@@ -9,16 +9,21 @@
 
 namespace lock::rdma {
 constexpr size_t kFlagOffset = 0x10000;
-constexpr size_t kDataOffset = 0x20000;
+constexpr size_t kMaxBenchmarkLocks = 10000;
+constexpr size_t kDataOffset = 0x24000;
+constexpr size_t kReceiveOffset = 0x40000;
+static_assert(kFlagOffset + kMaxBenchmarkLocks * sizeof(uint64_t) <= kDataOffset);
+static_assert(kDataOffset + kMaxBenchmarkLocks * sizeof(uint64_t) <= kReceiveOffset);
 constexpr size_t kLogOffset = 0x100000;
 constexpr size_t kScratchOffset = 64ULL * 1024 * 1024;
+constexpr size_t kScratchBytes = 16ULL * 1024 * 1024;
 constexpr size_t kDefaultMemoryBytes = 128ULL * 1024 * 1024;
 
 struct Peer {
     NodeId id;
     std::string ip;
 };
-enum class CompletionKind { Receive, Send, Write, CompareSwap, Read };
+enum class CompletionKind { Receive, Send, Write, CompareSwap, Read, FetchAdd };
 struct Completion {
     CompletionKind kind;
     NodeId peer;
@@ -76,11 +81,20 @@ public:
     // The caller owns SQ credits; end identifies the completed prefix.
     void send_batch(NodeId peer, std::span<const Message> messages,
                     WorkId end, size_t lane);
+    void read(NodeId peer, void* result, size_t length, size_t remote_offset,
+              WorkId work_id);
     // A signaled, eight-byte peer READ into registered, aligned storage.
     void read_word(NodeId peer, uint64_t* result, size_t remote_offset,
                    WorkId work_id);
     void compare_swap(NodeId peer, uint64_t* result, size_t remote_offset,
                       uint64_t expected, uint64_t desired, WorkId work_id);
+    void fetch_add(NodeId peer, uint64_t* result, size_t remote_offset,
+                   uint64_t increment, WorkId work_id);
+    // Post both WRs together. The signaled READ retires the FAA and the
+    // speculative read; the caller must validate the prefetched contents.
+    void fetch_add_read(NodeId peer, uint64_t* result, size_t remote_offset,
+                        uint64_t increment, std::span<uint64_t> prefetched,
+                        size_t read_offset, WorkId work_id);
     // Reuse the caller's completion storage on the hot path.
     void poll_into(std::vector<Completion>& out, int batch = 64);
     void poll_replication_into(std::vector<Completion>& out, int batch = 64,

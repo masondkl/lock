@@ -4,6 +4,7 @@
 #include "lock/locks/retirement_gc.h"
 #include <cassert>
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -20,6 +21,8 @@ struct Posted {
     Message message;
     size_t offset = 0;
     uint64_t inline_value = 0;
+    size_t length = 0;
+    const void* source = nullptr;
 };
 std::vector<Posted> posted;
 }
@@ -45,12 +48,13 @@ void* Transport::allocate(size_t length, size_t alignment) {
     return ptr;
 }
 size_t Transport::memory_bytes() const { return impl_->cfg.memory_bytes; }
+NodeId Transport::self() const { return impl_->cfg.self; }
 size_t Transport::remote_memory_bytes(NodeId) const { return memory_bytes(); }
 void Transport::send(NodeId peer, const Message& m, WorkId id, bool, size_t) {
     posted.push_back({CompletionKind::Send, peer, id, nullptr, m});
 }
-bool Transport::write(NodeId peer, const void*, size_t, size_t offset, WorkId id, bool signal) {
-    posted.push_back({CompletionKind::Write, peer, id, nullptr, {}, offset});
+bool Transport::write(NodeId peer, const void* source, size_t length, size_t offset, WorkId id, bool signal) {
+    posted.push_back({CompletionKind::Write, peer, id, nullptr, {}, offset, 0, length, source});
     return signal;
 }
 bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
@@ -62,9 +66,19 @@ bool Transport::write_inline(NodeId peer, uint64_t value, size_t offset,
 void Transport::read_word(NodeId peer, uint64_t* result, size_t, WorkId id) {
     posted.push_back({CompletionKind::Read, peer, id, result, {}});
 }
+void Transport::read(NodeId peer, void* result, size_t length, size_t offset, WorkId id) {
+    posted.push_back({CompletionKind::Read, peer, id, static_cast<uint64_t*>(result), {}, offset, 0, length});
+}
 void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
-                             uint64_t, uint64_t, WorkId id) {
-    posted.push_back({CompletionKind::CompareSwap, peer, id, result, {}, offset});
+                             uint64_t expected, uint64_t, WorkId id) {
+    posted.push_back({CompletionKind::CompareSwap, peer, id, result, {}, offset, expected});
+}
+void Transport::fetch_add(NodeId peer, uint64_t* result, size_t offset, uint64_t increment, WorkId id) {
+    posted.push_back({CompletionKind::FetchAdd, peer, id, result, {}, offset, increment});
+}
+void Transport::fetch_add_read(NodeId peer, uint64_t* result, size_t offset, uint64_t increment,
+                               std::span<uint64_t>, size_t, WorkId id) {
+    posted.push_back({CompletionKind::Read, peer, id, result, {}, offset, increment});
 }
 void Transport::poll_into(std::vector<Completion>& out, int) { out.clear(); }
 } // namespace lock::rdma
@@ -96,6 +110,97 @@ struct ClientEngineTestAccess {
     }
     static void require(bool ok) {
         if (!ok) throw std::runtime_error("empty critical section regression failed");
+    }
+    static void test_binary_kv(Backend backend, unsigned get_percent) {
+        using rdma::CompletionKind;
+        rdma::Config nc; nc.self = 5;
+        rdma::Transport net(nc);
+        ClientConfig cfg;
+        cfg.self = 5; cfg.replicas = {1, 2, 3}; cfg.backend = backend;
+        cfg.lock_count = 4; cfg.key_bytes = 1025; cfg.value_bytes = 8193;
+        cfg.kv_get_percent = get_percent; cfg.outstanding = 2; cfg.client_count = 1;
+        ClientEngine engine(net, cfg);
+        require(engine.ops_[0].data_value != engine.ops_[1].data_value);
+        engine.measurement_end_ = ClientEngine::Clock::time_point::max();
+        engine.latency_samples_.prepare(64);
+        const size_t record_bytes = cfg.key_bytes + cfg.value_bytes;
+        std::vector<uint8_t> store(cfg.lock_count * record_bytes);
+        KvKeys server_keys(cfg.lock_count, cfg.key_bytes);
+        server_keys.initialize_keys(store.data(), cfg.value_bytes);
+        std::vector<bool> written(cfg.lock_count);
+        size_t gets = 0;
+        bool read_after_set = false;
+        for (size_t i = 0; i < 64; ++i) {
+            posted.clear();
+            const size_t slot = i % cfg.outstanding;
+            engine.submit(slot);
+            auto& op = engine.ops_[slot];
+            if (i == 0 && !op.get) {
+                // Model a known SET preparation time without a wall-clock delay.
+                op.begun = op.acquire_begun - std::chrono::seconds(1);
+                engine.measurement_begin_ = op.begun;
+            }
+            require(posted.size() == 1);
+            if (!uses_replicated_log(backend)) {
+                const auto acquire = last(backend == Backend::DecLock ? CompletionKind::FetchAdd
+                                                                     : CompletionKind::CompareSwap);
+                *acquire.result = 0;
+                engine.handle(done(acquire));
+            } else {
+                require(message_kind(posted.back().message) == Kind::Acquire);
+                const auto grant = backend == Backend::Mu ? Kind::Grant : Kind::Order;
+                auto m = message(grant, 1, op.lock, op.request); m.value = i;
+                engine.handle(receive(m));
+            }
+            require(posted.size() == 2); // Only the data transfer may follow the grant.
+            const auto data = posted.back();
+            const size_t offset = op.lock * record_bytes;
+            require(data.peer == 1 && data.length == record_bytes &&
+                    data.offset == net.memory_bytes() - rdma::kScratchBytes + offset);
+            const auto* value = static_cast<const uint8_t*>(op.data_value) + cfg.key_bytes;
+            if (op.get) {
+                require(data.kind == CompletionKind::Read && data.result == op.data_value);
+                std::memcpy(data.result, store.data() + offset, data.length);
+                if (written[op.lock]) {
+                    require(std::memcmp(value, engine.set_value_.data(), cfg.value_bytes) == 0);
+                    read_after_set = true;
+                } else {
+                    require(std::all_of(value, value + cfg.value_bytes, [](uint8_t b) { return b == 0; }));
+                }
+                ++gets;
+            } else {
+                require(data.kind == CompletionKind::Write && data.source == op.data_value);
+                require(std::memcmp(value, engine.set_value_.data(), cfg.value_bytes) == 0);
+                std::memcpy(store.data() + offset, data.source, data.length);
+                written[op.lock] = true;
+            }
+            require(std::memcmp(op.data_value, server_keys.key(op.lock).data(), cfg.key_bytes) == 0);
+            engine.handle(done(data));
+            require(posted.size() == 3);
+            if (backend != Backend::Mu) {
+                auto release = posted.back();
+                if (backend == Backend::DecLock) {
+                    require(release.kind == CompletionKind::Read && release.inline_value == exclusive::kRouteMask);
+                    *release.result = 1; // Solitary holder in the CQL queue.
+                } else if (backend == Backend::ShiftLock) {
+                    require(release.kind == CompletionKind::CompareSwap && release.inline_value != 0);
+                    *release.result = release.inline_value; // Successfully cleared our tail.
+                }
+                engine.handle(done(release));
+            }
+            if (uses_replicated_log(backend))
+                engine.handle(receive(message(Kind::ReleaseAck, 1, op.lock, op.request)));
+            require(engine.completed_ == i + 1 && engine.completed_gets_ == gets);
+            if (i == 0 && !op.get) {
+                const auto latency = engine.latency_samples_.summarize();
+                const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(op.acquired - op.acquire_begun);
+                require(latency.acquire.p50 == static_cast<uint64_t>(wait.count()));
+                require(latency.total.p50 >= latency.acquire.p50 + 1'000'000'000);
+            }
+        }
+        if (get_percent == 100) require(gets == 64);
+        else if (get_percent == 0) require(gets == 0);
+        else require(gets > 0 && gets < 64 && read_after_set);
     }
     static void test_empty_sections() {
         rdma::Config nc; nc.self = 5;
@@ -317,6 +422,8 @@ struct ClientEngineTestAccess {
         require(after.size() == 1 && after[0].message.other == 0);
     }
     static void run() {
+        for (auto backend : {Backend::Cas, Backend::Mu, Backend::Handoff, Backend::DecLock, Backend::ShiftLock})
+            for (unsigned mix : {0u, 50u, 100u}) test_binary_kv(backend, mix);
         test_empty_sections();
         test_retirement_gc();
         test_inline_marker_backpressure();

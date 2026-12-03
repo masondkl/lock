@@ -59,6 +59,17 @@ class TestMetrics(unittest.TestCase):
         self.assertIn("by-read=3 by-handoff=4", format_summary(summary))
         self.assertIn("reads=5 local-probes=1", format_summary(summary))
 
+    def test_zero_client_preserves_throughput_and_has_no_latency(self):
+        zero = dict(self.results[0], completed=0, acquire_p50_ns=0, total_p99_ns=0)
+        summary = summarize(dict(self.case, backend="shiftlock"), [zero, self.results[1]])
+        self.assertEqual(summary["clients"], 2)
+        self.assertEqual(summary["min_client_pairs_per_second"], 0)
+        self.assertEqual(summary["aggregate_pairs_per_second"], 200)
+        self.assertEqual(summary["acquire_p50_min_us"], 5)
+        self.assertIn("no in-window latency samples", format_client(zero))
+        with self.assertRaisesRegex(ValueError, "no completed pairs"):
+            summarize(self.case, [zero])
+
     def test_empty_results_rejected(self):
         with self.assertRaisesRegex(ValueError, "no client results"):
             summarize(self.case, [])

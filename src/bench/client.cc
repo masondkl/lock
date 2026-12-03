@@ -7,6 +7,7 @@
 #include "lock/locks/retirement_gc.h"
 #include <cstddef>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,8 @@ uint64_t nanos(std::chrono::steady_clock::duration d) {
 } // namespace
 ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     : net_(net), cfg_(std::move(cfg)),
+      // Keep the operation mix independent of the key picker's random stream.
+      mix_rng_(cfg_.seed ^ (static_cast<uint64_t>(cfg_.self) << 32) ^ 0xd1b54a32d192ed03ULL),
       ops_(cfg_.outstanding * cfg_.workers) {
     if (cfg_.workers < 1 || cfg_.workers > 16 ||
         cfg_.outstanding * cfg_.workers > 512)
@@ -38,7 +41,7 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
     if (cfg_.mu_lanes == 0 || cfg_.mu_lanes > 8)
         throw std::invalid_argument("invalid client Mu lane count");
     if (cfg_.outstanding == 0 || cfg_.outstanding > 512 || cfg_.lock_count == 0 ||
-        cfg_.lock_count > 1000)
+        cfg_.lock_count > rdma::kMaxBenchmarkLocks)
         throw std::invalid_argument("invalid client window or lock count");
     if (cfg_.handoff_gc && cfg_.backend != Backend::Handoff)
         throw std::invalid_argument("retirement GC requires handoff");
@@ -47,9 +50,41 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
             net_.memory_bytes() < rdma::kScratchOffset + 16ULL * 1024 * 1024)
             throw std::invalid_argument("peer READ requires the handoff client layout");
     }
+    if (!cfg_.kv_shards || cfg_.kv_shards > cfg_.replicas.size() ||
+        (!cfg_.kv_get_percent && (cfg_.kv_shards > 1 || cfg_.local_lock)))
+        throw std::invalid_argument("KV sharding and local lock require a valid KV workload");
+    if (cfg_.local_lock) local_queues_.resize(cfg_.lock_count);
+    if (cfg_.kv_get_percent) {
+        if (*cfg_.kv_get_percent > 100 || cfg_.critical_section_ops != 1)
+            throw std::invalid_argument("KV requires get percent 0..100 and one protected operation");
+        kv_table_bytes(cfg_.lock_count, cfg_.key_bytes, cfg_.value_bytes);
+        kv_keys_.emplace(cfg_.lock_count, cfg_.key_bytes);
+        records_.reserve(cfg_.lock_count);
+        for (size_t key = 0; key < cfg_.lock_count; ++key) {
+            const NodeId owner = cfg_.replicas[key % cfg_.kv_shards];
+            const size_t base = net_.remote_memory_bytes(owner) - rdma::kScratchBytes;
+            records_.push_back({owner, base + (key / cfg_.kv_shards) * (cfg_.key_bytes + cfg_.value_bytes)});
+        }
+        if (*cfg_.kv_get_percent < 100) {
+            set_value_.resize(cfg_.value_bytes);
+            std::mt19937_64 values(cfg_.self);
+            for (auto& byte : set_value_) byte = values() & 0xff;
+        }
+    }
+    if (cfg_.backend == Backend::DecLock || cfg_.backend == Backend::ShiftLock) {
+        exclusive::Layout layout(cfg_.backend, cfg_.client_count * ops_.size());
+        for (size_t shard = 0; shard < cfg_.kv_shards; ++shard)
+            if (layout.header(cfg_.lock_count) > net_.remote_memory_bytes(cfg_.replicas[shard]) - rdma::kScratchBytes)
+                throw std::invalid_argument("exclusive lock table exceeds remote memory");
+        exclusive_.emplace(net_, ops_.size(), layout,
+                           [this](size_t slot) { begin_critical_section(slot); },
+                           [this](size_t slot) { complete(slot); });
+        // Lock WRs use slot + 1. Keep the workload's data WRs disjoint.
+        next_work_ = ops_.size() + 1;
+    }
     for (auto& op : ops_) {
         op.cas_result = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
-        op.data_value = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
+        op.data_value = net_.allocate(kv_keys_ ? cfg_.key_bytes + cfg_.value_bytes : sizeof(uint64_t), 8);
         op.release_zero = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
         *op.release_zero = 0;
         if (cfg_.handoff_peer_read)
@@ -83,12 +118,36 @@ void ClientEngine::submit(size_t slot) {
     ++op.generation;
     op.request = make_request_id(cfg_.self, next_sequence_++);
     op.lock = pickers_.at(slot / cfg_.outstanding).next();
+    if (kv_keys_)
+        op.get = std::uniform_int_distribution<unsigned>(0, 99)(mix_rng_) < *cfg_.kv_get_percent;
     op.begun = Clock::now();
+    op.acquire_begun = op.begun;
+    if (kv_keys_ && !op.get) {
+        auto* record = static_cast<uint8_t*>(op.data_value);
+        std::memcpy(record, kv_keys_->key(op.lock).data(), cfg_.key_bytes);
+        std::memcpy(record + cfg_.key_bytes, set_value_.data(), cfg_.value_bytes);
+        op.acquire_begun = Clock::now();
+    }
     op.ordered = false; op.started = false;
     op.predecessor = 0; op.successor = 0;
     op.position = 0; op.successor_position = 0; op.log_slot = 0;
     requests_.emplace(op.request, slot);
-    if (cfg_.backend == Backend::Cas) {
+    if (cfg_.local_lock) {
+        auto& queue = local_queues_[op.lock];
+        queue.push_back(slot);
+        if (queue.size() > 1) {
+            op.phase = Phase::WaitGrant;
+            return;
+        }
+    }
+    acquire_remote(slot);
+}
+void ClientEngine::acquire_remote(size_t slot) {
+    auto& op = ops_[slot];
+    if (exclusive_) {
+        op.phase = Phase::WaitGrant;
+        exclusive_->submit(slot, op.lock, kv_keys_ ? records_[op.lock].node : cfg_.replicas.front());
+    } else if (cfg_.backend == Backend::Cas) {
         post_cas(slot);
     } else if (cfg_.backend == Backend::Mu) {
         op.phase = Phase::WaitGrant;
@@ -111,10 +170,20 @@ void ClientEngine::begin_critical_section(size_t slot) {
         return;
     }
     op.phase = Phase::Writing;
-    *op.data_value = op.request;
+    const WorkId work = track(slot, Purpose::DataWrite);
+    if (kv_keys_) {
+        const size_t bytes = cfg_.key_bytes + cfg_.value_bytes;
+        const auto& record = records_[op.lock];
+        if (op.get)
+            net_.read(record.node, op.data_value, bytes, record.offset, work);
+        else
+            net_.write(record.node, op.data_value, bytes, record.offset, work);
+        return;
+    }
+    *static_cast<uint64_t*>(op.data_value) = op.request;
     net_.write(cfg_.replicas.front(), op.data_value, sizeof(uint64_t),
                rdma::kDataOffset + op.lock * sizeof(uint64_t),
-               track(slot, Purpose::DataWrite));
+               work);
 }
 void ClientEngine::finish_empty_sections() {
     // Run before handling the next network event or submitting more work.
@@ -135,8 +204,10 @@ void ClientEngine::release(size_t slot) {
     if (op.phase != Phase::Writing && op.phase != Phase::EmptyCriticalSection)
         throw std::runtime_error("release before critical section completion");
     op.phase = Phase::WaitRelease;
-    if (cfg_.backend == Backend::Handoff) {
-        // The protected WRITE has completed, or no data work was issued.
+    if (exclusive_) {
+        exclusive_->release(slot);
+    } else if (cfg_.backend == Backend::Handoff) {
+        // Any protected data transfer has completed.
         // Publish before
         // either the leader marker or HANDOFF, even if marker posting stalls.
         if (cfg_.handoff_peer_read) {
@@ -166,11 +237,18 @@ void ClientEngine::complete(size_t slot) {
     auto& op = ops_[slot];
     auto now = Clock::now();
     if (op.begun >= measurement_begin_ && now <= measurement_end_) {
-        latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
+        latency_samples_.record(nanos(op.acquired - op.acquire_begun), nanos(now - op.begun));
         ++completed_;
+        if (op.get) ++completed_gets_;
     }
     requests_.erase(op.request);
     op.phase = Phase::Idle;
+    if (cfg_.local_lock) {
+        auto& queue = local_queues_[op.lock];
+        if (queue.empty() || queue.front() != slot) throw std::logic_error("local lock owner mismatch");
+        queue.pop_front();
+        if (!queue.empty()) acquire_remote(queue.front());
+    }
 }
 
 void ClientEngine::deliver_handoff(RequestId predecessor, const Retired& record) {
@@ -390,6 +468,12 @@ void ClientEngine::handle_next(const rdma::Completion& c) {
 
 void ClientEngine::handle(const rdma::Completion& c) {
     if (c.kind == rdma::CompletionKind::Send) return;
+    if (exclusive_ && (c.kind == rdma::CompletionKind::Receive
+                       ? c.peer != cfg_.replicas.front()
+                       : c.work_id <= ops_.size())) {
+        exclusive_->handle(c);
+        return;
+    }
     if (c.kind == rdma::CompletionKind::Receive) {
         if (c.message.sender != c.peer)
             throw std::runtime_error("message sender mismatch");
@@ -511,8 +595,9 @@ void ClientEngine::handle(const rdma::Completion& c) {
         else throw std::runtime_error("CAS returned invalid lock value");
         break;
     case Purpose::DataWrite:
-        if (c.kind != rdma::CompletionKind::Write || op.phase != Phase::Writing)
-            throw std::runtime_error("invalid data WRITE completion");
+        if (c.kind != (op.get ? rdma::CompletionKind::Read : rdma::CompletionKind::Write) ||
+            op.phase != Phase::Writing)
+            throw std::runtime_error("invalid data I/O completion");
         release(wait.slot);
         break;
     case Purpose::ReleaseCas:
@@ -568,6 +653,10 @@ void ClientEngine::run() {
             handle(event);
             if (!empty_sections_.empty()) finish_empty_sections();
         }
+        if (exclusive_) {
+            exclusive_->drain_local();
+            if (!empty_sections_.empty()) finish_empty_sections();
+        }
         if (now >= measurement_end_ && requests_.empty() &&
             markers_drained() && deferred_marker_slots_.empty() &&
             retired_.empty() && awaited_.empty() && read_receipts_.empty() &&
@@ -588,8 +677,7 @@ void ClientEngine::print_result() {
     if (latency_samples_.size() != completed_)
         throw std::runtime_error("latency sample count mismatch");
     const auto latency = latency_samples_.summarize();
-    const char* name = cfg_.backend == Backend::Cas ? "cas" :
-                       cfg_.backend == Backend::Mu ? "mu" : "handoff";
+    const char* name = backend_name(cfg_.backend);
     std::cout << "RESULT {"
               << "\"node\":" << cfg_.self
               << ",\"backend\":\"" << name << "\""
@@ -620,7 +708,12 @@ void ClientEngine::print_result() {
               << ",\"local_probes\":" << local_probes_
               << ",\"read_misses\":" << read_misses_
               << ",\"read_skipped\":" << read_skipped_
-              << ",\"redundant_handoffs\":" << redundant_handoffs_
-              << "}" << std::endl;
+              << ",\"redundant_handoffs\":" << redundant_handoffs_;
+    if (kv_keys_)
+        std::cout << ",\"kv_shards\":" << cfg_.kv_shards << ",\"local_lock\":" << int(cfg_.local_lock)
+                  << ",\"kv_get_percent\":" << *cfg_.kv_get_percent
+                  << ",\"key_bytes\":" << cfg_.key_bytes << ",\"value_bytes\":" << cfg_.value_bytes
+                  << ",\"gets\":" << completed_gets_ << ",\"sets\":" << completed_ - completed_gets_;
+    std::cout << "}" << std::endl;
 }
 } // namespace lock

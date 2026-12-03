@@ -19,32 +19,53 @@ from cluster import Remote, Topology
 from metrics import SUMMARY_FIELDS, summarize, format_summary, format_client
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BACKENDS = ("cas", "mu", "handoff", "declock", "shiftlock")
+KV_SETTINGS = ("kv_get_percent", "key_bytes", "value_bytes")
 
 def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 def cases(suite: dict):
-    allowed = {"cas", "mu", "handoff"}
-    if set(suite["backends"]) - allowed:
+    if set(suite["backends"]).difference(BACKENDS):
         raise ValueError("unknown backend")
     locks = suite["locks"]
     critical_section_ops = suite.get("critical_section_ops", 1)
-    if type(locks) is not int or not 1 <= locks <= 1000:
-        raise ValueError("locks must be an integer in 1..1000")
+    if type(locks) is not int or not 1 <= locks <= 10000:
+        raise ValueError("locks must be an integer in 1..10000")
     if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
         raise ValueError("critical_section_ops must be 0 or 1")
-    for backend, distribution, workers, outstanding, repeat in itertools.product(
+    mixes = suite.get("kv_get_percentages", [None])
+    key_bytes, value_bytes = suite.get("key_bytes", 64), suite.get("value_bytes", 4096)
+    if "kv_get_percentages" in suite:
+        if (not isinstance(mixes, list) or not mixes or
+                any(type(p) is not int or not 0 <= p <= 100 for p in mixes)):
+            raise ValueError("kv_get_percentages must list percentages in 0..100")
+        if (critical_section_ops != 1 or type(key_bytes) is not int or key_bytes < 1 or
+                (key_bytes == 1 and locks > 256) or type(value_bytes) is not int or
+                value_bytes < 1 or key_bytes + value_bytes > (16 << 20) // locks):
+            raise ValueError("invalid KV key/value sizes or empty critical section")
+    shards = suite.get("kv_shards", 1)
+    local = suite.get("local_lock", False)
+    if type(shards) is not int or not 1 <= shards <= suite.get("replicas", 3) or type(local) is not bool:
+        raise ValueError("invalid KV shard count or local lock setting")
+    if (shards > 1 or local) and "kv_get_percentages" not in suite:
+        raise ValueError("sharding and local locking require a KV workload")
+    for backend, distribution, workers, outstanding, repeat, mix in itertools.product(
             suite["backends"], suite["distributions"], suite.get("workers", [1]),
-            suite["outstanding"], range(suite["repetitions"])):
+            suite["outstanding"], range(suite["repetitions"]), mixes):
         if outstanding < 1 or outstanding > 512:
             raise ValueError("outstanding must be 1..512")
         if distribution not in ("uniform", "zipf_0.5", "zipf_0.99"):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
+        if backend in ("declock", "shiftlock") and workers * outstanding > 256:
+            raise ValueError("exclusive baselines support at most 256 in-flight requests per client")
         yield dict(backend=backend, distribution=distribution,
                    workers=workers, outstanding=outstanding, repeat=repeat,
                    locks=locks, critical_section_ops=critical_section_ops,
+                   **({"kv_get_percent": mix, "key_bytes": key_bytes, "kv_shards": shards, "local_lock": int(local),
+                       "value_bytes": value_bytes} if mix is not None else {}),
                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
 
 def arg(name: str, value) -> str:
@@ -61,6 +82,11 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     ]
     if smoke:
         return ["./build/lock_rdma_smoke", *common]
+    if "kv_get_percent" in case:
+        common.extend(arg(key.replace("_", "-"), case[key]) for key in KV_SETTINGS)
+        common.append(arg("kv-shards", case.get("kv_shards", 1)))
+        if node.role == "client":
+            common.append(arg("local-lock", case.get("local_lock", 0)))
     if node.role == "client":
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
@@ -152,11 +178,59 @@ def kill_node(remote: Remote, node, folder: str) -> None:
               f"kill \"$pid\" 2>/dev/null || true; fi")
     remote.command(node, script, check=False)
 
+def parse_client_results(clients, logs, suite, case):
+    for node_id, log in logs.items():
+        if any(line.startswith("ERROR ") for line in log.splitlines()):
+            raise RuntimeError(f"node {node_id} reported a runtime error")
+    results = []
+    for node_id in clients:
+        log = logs[node_id]
+        found = [line.split("RESULT ", 1)[1] for line in log.splitlines()
+                 if line.startswith("RESULT ")]
+        if len(found) != 1:
+            raise ValueError(f"node {node_id} did not emit exactly one RESULT")
+        record = json.loads(found[0])
+        if (record.get("node") != node_id or
+            record.get("backend") != case["backend"] or
+            record.get("workers") != case.get("workers", 1) or
+            record.get("outstanding_per_worker") != case["outstanding"] or
+            record.get("locks") != case["locks"] or
+            record.get("critical_section_ops") != case["critical_section_ops"] or
+            record.get("handoff_gc") != int(case["backend"] == "handoff" and
+                                             suite.get("handoff_gc", False))):
+            raise ValueError(f"invalid result identity from node {node_id}")
+        if record.get("measurement_seconds", 0) <= 0:
+            raise ValueError(f"invalid measurement duration from node {node_id}")
+        count = record.get("completed")
+        if type(count) is not int or count < 0:
+            raise ValueError(f"invalid completion count from node {node_id}")
+        # An exclusive tail contender may drain only after the measured window.
+        if count == 0 and case["backend"] not in ("declock", "shiftlock"):
+            raise ValueError(f"no completed pairs from node {node_id}")
+        if "kv_get_percent" in case:
+            gets, sets = record.get("gets"), record.get("sets")
+            if (any(record.get(k) != case[k] for k in KV_SETTINGS) or
+                    type(gets) is not int or type(sets) is not int or min(gets, sets) < 0 or
+                    gets + sets != record["completed"] or
+                    (case["kv_get_percent"] == 0 and gets) or
+                    (case["kv_get_percent"] == 100 and sets)):
+                raise ValueError(f"invalid KV result from node {node_id}")
+        if (record.get("latency_samples") != record["completed"] or
+                record.get("latency_sample_capacity") != suite["latency_sample_capacity"] or
+                record["completed"] > record["latency_sample_capacity"]):
+            raise ValueError(f"invalid latency sample accounting from node {node_id}")
+        results.append(record)
+    return results
+
 def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
              remote_dir: str, output_dir: pathlib.Path, smoke: bool = False) -> dict:
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
+    if "kv_get_percent" in case:
+        name += f"-get{case['kv_get_percent']}-key{case['key_bytes']}-value{case['value_bytes']}"
+    if "kv_get_percent" in case:
+        name += f"-shards{case.get('kv_shards', 1)}-local{case.get('local_lock', 0)}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -186,35 +260,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     (n.id for n in topo.nodes),
                     pool.map(lambda n: remote.command(
                         n, f"cat {shlex.quote(folder + '/node.log')}"), topo.nodes)))
-            for node_id, log in logs.items():
-                if any(line.startswith("ERROR ") for line in log.splitlines()):
-                    raise RuntimeError(f"node {node_id} reported a runtime error")
-            results = []
-            for node_id in topo.clients:
-                log = logs[node_id]
-                found = [line.split("RESULT ", 1)[1] for line in log.splitlines()
-                         if line.startswith("RESULT ")]
-                if len(found) != 1:
-                    raise ValueError(f"node {node_id} did not emit exactly one RESULT")
-                record = json.loads(found[0])
-                if (record.get("node") != node_id or
-                    record.get("backend") != case["backend"] or
-                    record.get("workers") != case.get("workers", 1) or
-                    record.get("outstanding_per_worker") != case["outstanding"] or
-                    record.get("locks") != case["locks"] or
-                    record.get("critical_section_ops") != case["critical_section_ops"] or
-                    record.get("handoff_gc") != int(case["backend"] == "handoff" and
-                                                     suite.get("handoff_gc", False))):
-                    raise ValueError(f"invalid result identity from node {node_id}")
-                if record.get("measurement_seconds", 0) <= 0:
-                    raise ValueError(f"invalid measurement duration from node {node_id}")
-                if record.get("completed", 0) <= 0:
-                    raise ValueError(f"no completed pairs from node {node_id}")
-                if (record.get("latency_samples") != record["completed"] or
-                        record.get("latency_sample_capacity") != suite["latency_sample_capacity"] or
-                        record["completed"] > record["latency_sample_capacity"]):
-                    raise ValueError(f"invalid latency sample accounting from node {node_id}")
-                results.append(record)
+            results = parse_client_results(topo.clients, logs, suite, case)
             manifest["client_results"] = results
             if suite.get("profile_leader", False) and case["backend"] in ("mu", "handoff"):
                 prefix = ("LEADER_PROFILE " if case["backend"] == "mu"
@@ -223,6 +269,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     line for line in logs[topo.replicas[0]].splitlines()
                     if line.startswith(prefix)]
             manifest["summary"] = summarize(case, results)
+            if "kv_get_percent" in case:
+                manifest["summary"].update({key: case[key] for key in KV_SETTINGS})
+                manifest["summary"].update({key: sum(r[key] for r in results) for key in ("gets", "sets")})
             manifest["total_completed"] = manifest["summary"]["completed"]
             manifest["aggregate_goodput_pairs_per_second"] = (
                 manifest["summary"]["aggregate_pairs_per_second"])
@@ -269,13 +318,17 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--only-backend", choices=("cas", "mu", "handoff"))
+    ap.add_argument("--only-backend", choices=BACKENDS)
     ap.add_argument("--max-trials", type=int)
     ap.add_argument("--locks", type=int, choices=range(1, 1001),
-                    metavar="1..1000", help="Override number of locks")
+                    metavar="1..10000", help="Override number of locks")
     ap.add_argument("--critical-section-ops", type=int, choices=(0, 1),
                     help="0: immediate release; 1: one completed 8-byte WRITE (default)")
     ap.add_argument("--warmup-seconds", type=int, help="Override suite warmup")
+    ap.add_argument("--kv-get-percent", type=int, metavar="0..100",
+                    help="Enable indexed KV and set the percentage of GET operations")
+    ap.add_argument("--key-bytes", type=int, help="Binary KV key length")
+    ap.add_argument("--value-bytes", type=int, help="Binary KV value length")
     ap.add_argument("--duration-seconds", type=int, help="Override suite measurement")
     ap.add_argument("--latency-sample-capacity", type=int,
                     help="Exact samples preallocated per client (default 1.5M per measurement second)")
@@ -306,6 +359,13 @@ def main() -> int:
     if args.critical_section_ops is not None:
         suite["critical_section_ops"] = args.critical_section_ops
     suite.setdefault("critical_section_ops", 1)
+    if args.kv_get_percent is not None:
+        suite["kv_get_percentages"] = [args.kv_get_percent]
+    for key in ("key_bytes", "value_bytes"):
+        if getattr(args, key) is not None:
+            if "kv_get_percentages" not in suite:
+                ap.error("key/value widths require a KV workload")
+            suite[key] = getattr(args, key)
     if not args.smoke:
         # Validate the workload before any remote deployment.
         next(cases(suite), None)
@@ -389,7 +449,10 @@ def main() -> int:
           flush=True)
     valid = []
     with (output_dir / "summary.csv").open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
+        fields = SUMMARY_FIELDS
+        if "kv_get_percentages" in suite and not args.smoke:
+            fields += (*KV_SETTINGS, "gets", "sets")
+        writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         output.flush()
         for case in all_cases:

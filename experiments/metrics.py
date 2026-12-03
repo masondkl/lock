@@ -22,10 +22,13 @@ SUMMARY_FIELDS = (
 def summarize(case: dict, results: list[dict]) -> dict:
     if not results:
         raise ValueError("no client results for summary")
+    sampled = [r for r in results if r["completed"] > 0]
+    if not sampled:
+        raise ValueError("no completed pairs across clients")
     rates = [r["completed"] / r["measurement_seconds"] for r in results]
 
     def microseconds(key: str, fn) -> float:
-        return fn(r[key] for r in results) / 1000.0
+        return fn(r[key] for r in sampled) / 1000.0
 
     return {
         **{key: case[key] for key in
@@ -84,6 +87,8 @@ def format_summary(s: dict) -> str:
 
 
 def format_client(r: dict) -> str:
+    if r["completed"] == 0:
+        return f"node={r['node']} goodput=0 pairs/s (no in-window latency samples)"
     return (
         f"node={r['node']} goodput={r['completed'] / r['measurement_seconds']:,.0f} pairs/s "
         f"acq-p50={r['acquire_p50_ns'] / 1000:.1f}us "

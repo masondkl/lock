@@ -1,4 +1,5 @@
 #include "lock/config.h"
+#include "lock/bench/kv_workload.h"
 #include "lock/locks/backend.h"
 #include "lock/locks/handoff_state.h"
 #include <atomic>
@@ -59,16 +60,15 @@ int main(int argc, char** argv) {
         const size_t mu_lanes = opt.number("mu-lanes", 1);
         if (mu_lanes < 1 || mu_lanes > 8)
             throw std::invalid_argument("mu-lanes must be 1..8");
-        if (backend == lock::Backend::Cas && mu_lanes != 1)
-            throw std::invalid_argument("CAS does not use Mu lanes");
+        if (!lock::uses_replicated_log(backend) && mu_lanes != 1)
+            throw std::invalid_argument("only Mu and Handoff use Mu lanes");
         const size_t replication_batch = opt.number("replication-batch", 8);
         cfg.communication_batch = opt.number("leader-comm-batch", 64);
         if (!replication_batch || replication_batch > 16 ||
             !cfg.communication_batch || cfg.communication_batch > 64)
             throw std::invalid_argument("invalid leader batch size");
         const bool leader = cfg.self == replicas.front();
-        if (backend == lock::Backend::Mu ||
-            backend == lock::Backend::Handoff) {
+        if (lock::uses_replicated_log(backend)) {
             // Every replica must bootstrap identical per-lane QPs, including
             // passive followers, for the leader's one-sided inline WRITEs.
             cfg.replication_peers = replicas;
@@ -77,9 +77,25 @@ int main(int argc, char** argv) {
                 cfg.client_lane_peers = clients;
         }
         lock::rdma::Transport net(cfg);
+        const size_t shards = opt.number("kv-shards", 1);
+        if (!shards || shards > replicas.size() || (shards > 1 && !opt.has("kv-get-percent")))
+            throw std::invalid_argument("invalid number of KV memory shards");
+        const size_t shard = std::find(replicas.begin(), replicas.end(), cfg.self) - replicas.begin();
+        if (opt.has("kv-get-percent") && shard < shards && shard < lock_count) {
+            const size_t key_bytes = opt.number("key-bytes", 64);
+            const size_t value_bytes = opt.number("value-bytes", 4096);
+            lock::kv_table_bytes(lock_count, key_bytes, value_bytes);
+            const size_t local_keys = 1 + (lock_count - 1 - shard) / shards;
+            const size_t bytes = local_keys * (key_bytes + value_bytes);
+            void* table = net.allocate(bytes);
+            if (table != net.at(net.memory_bytes() - lock::rdma::kScratchBytes, bytes))
+                throw std::logic_error("unexpected KV data offset");
+            // Populate keys before clients connect. Values start zeroed in the registered region.
+            lock::KvKeys(lock_count, key_bytes).initialize_keys(table, value_bytes, shard, shards);
+        }
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
-        if (backend == lock::Backend::Mu || backend == lock::Backend::Handoff) {
+        if (lock::uses_replicated_log(backend)) {
             if (leader) {
                 if (backend == lock::Backend::Mu)
                     lock::run_mu_leader(net, cfg.self, replicas, clients,
@@ -114,7 +130,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<lock::ReplicatedLog> log;
         std::unique_ptr<lock::MuState> mu;
         std::unique_ptr<lock::HandoffState> handoff;
-        if (leader && backend != lock::Backend::Cas) {
+        if (leader && lock::uses_replicated_log(backend)) {
             log = std::make_unique<lock::ReplicatedLog>(
                 net, replicas, backend == lock::Backend::Mu);
             if (backend == lock::Backend::Mu)
@@ -164,7 +180,7 @@ int main(int argc, char** argv) {
                             net.send(peer, lock::message(lock::Kind::Stop, cfg.self));
                     }
                 } else if ((kind == lock::Kind::Acquire || kind == lock::Kind::Release) &&
-                           started && backend != lock::Backend::Cas) {
+                           started && lock::uses_replicated_log(backend)) {
                     if (std::find(clients.begin(), clients.end(), event.peer) == clients.end() ||
                         lock::request_node(m.request) != event.peer ||
                         m.lock_id >= lock_count)

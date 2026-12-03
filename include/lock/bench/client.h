@@ -1,4 +1,6 @@
 #pragma once
+#include "lock/bench/kv_workload.h"
+#include "lock/bench/exclusive_baselines.h"
 #include "lock/bench/workload.h"
 #include "lock/bench/latency_samples.h"
 #include "lock/locks/backend.h"
@@ -8,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 namespace lock {
@@ -16,7 +19,12 @@ struct ClientConfig {
     NodeId self = 0;
     std::vector<NodeId> replicas;
     size_t lock_count = 1000;
+    size_t client_count = 0; // Used to size the exclusive queue for all clients.
     size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte WRITE
+    std::optional<uint64_t> kv_get_percent;
+    size_t kv_shards = 1;
+    bool local_lock = false;
+    size_t key_bytes = 64, value_bytes = 4096;
     size_t outstanding = 1;
     size_t workers = 1;
     size_t mu_lanes = 1;
@@ -33,6 +41,8 @@ struct ClientConfig {
 class ClientEngine {
 public:
     ClientEngine(rdma::Transport& net, ClientConfig cfg);
+    ClientEngine(const ClientEngine&) = delete;
+    ClientEngine& operator=(const ClientEngine&) = delete;
     void run();
 private:
     // Hardware-free event-order regression tests drive the real client state machine.
@@ -47,19 +57,21 @@ private:
         uint64_t generation = 0;
         bool ordered = false;
         bool started = false;
+        bool get = false;
         RequestId predecessor = 0;
         RequestId successor = 0;
         uint64_t position = 0;
         uint64_t successor_position = 0;
         uint64_t log_slot = 0;
         uint64_t* cas_result = nullptr;
-        uint64_t* data_value = nullptr;
+        void* data_value = nullptr;
         uint64_t* release_zero = nullptr;
         uint64_t* read_result = nullptr;
         // An operation may finish by HANDOFF while a READ is still in flight.
         // Do not recycle this operation or its result buffer until its CQE.
         bool read_pending = false;
         Clock::time_point begun{};
+        Clock::time_point acquire_begun{};
         Clock::time_point acquired{};
     };
     struct Awaited {
@@ -79,7 +91,15 @@ private:
     rdma::Transport& net_;
     ClientConfig cfg_;
     std::vector<LockPicker> pickers_;
+    std::optional<KvKeys> kv_keys_;
+    std::mt19937_64 mix_rng_;
+    struct RecordLocation { NodeId node; size_t offset; };
+    std::vector<RecordLocation> records_;
+    std::vector<std::deque<size_t>> local_queues_;
+    size_t completed_gets_ = 0;
+    std::vector<uint8_t> set_value_;
     std::vector<Operation> ops_;
+    std::optional<exclusive::Client> exclusive_;
     // Empty sections complete synchronously in the event loop, after the
     // current receive/CQE handler returns. Local handoffs can append more
     // ready slots; the iterative drain prevents recursive release chains.
@@ -118,6 +138,7 @@ private:
     LatencySamples latency_samples_;
     WorkId track(size_t slot, Purpose purpose);
     void submit(size_t slot);
+    void acquire_remote(size_t slot);
     void post_cas(size_t slot);
     void begin_critical_section(size_t slot);
     void finish_empty_sections();

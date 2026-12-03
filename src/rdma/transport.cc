@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <netinet/in.h>
 #include <stdexcept>
@@ -30,7 +31,7 @@ struct Bootstrap {
 static_assert(sizeof(Bootstrap) == 48);
 struct LaneBootstrap { uint32_t qpn, psn; };
 static_assert(sizeof(LaneBootstrap) == 8);
-enum class Tag : uint64_t { Receive = 1, Send = 2, Write = 3, Cas = 4, Read = 5 };
+enum class Tag : uint64_t { Receive = 1, Send = 2, Write = 3, Cas = 4, Read = 5, Faa = 6 };
 uint64_t encode(Tag tag, NodeId peer, uint64_t token) {
     if (peer > 255 || token > kTokenMask)
         throw std::runtime_error("RDMA work ID exceeds encoding range");
@@ -150,7 +151,7 @@ struct Transport::Impl {
     void* mem = nullptr;
     uint16_t lid = 0;
     std::map<NodeId, Connection> connections;
-    size_t recv_next = 0x40000;
+    size_t recv_next = kReceiveOffset;
     size_t scratch_next = 0;
     bool connected = false;
     explicit Impl(Config c) : cfg(std::move(c)) {
@@ -158,7 +159,7 @@ struct Transport::Impl {
             throw std::invalid_argument("invalid local ID or registered memory size");
         if (cfg.replication_lanes < 1 || cfg.replication_lanes > 8)
             throw std::invalid_argument("replication lane count must be 1..8");
-        scratch_next = cfg.memory_bytes - 16ULL * 1024 * 1024;
+        scratch_next = cfg.memory_bytes - kScratchBytes;
         if (!cfg.communication_batch || cfg.communication_batch > 64)
             throw std::invalid_argument("communication batch must be 1..64");
         if (cfg.receive_depth < 2 || cfg.receive_depth > 1024)
@@ -421,6 +422,55 @@ struct Transport::Impl {
             throw std::out_of_range("registered memory offset out of range");
         return static_cast<char*>(mem) + offset;
     }
+    void post_faa(NodeId peer, uint64_t* result, size_t offset,
+                  uint64_t increment, WorkId id,
+                  std::span<uint64_t> prefetched = {}, size_t read_offset = 0) {
+        verify_remote(peer, offset, sizeof(uint64_t));
+        if ((offset % 8) || !is_local(result, sizeof(uint64_t)) ||
+            (reinterpret_cast<uintptr_t>(result) % 8))
+            throw std::invalid_argument("FAA result and remote offset must be aligned");
+
+        auto& c = conn(peer);
+        ibv_sge atomic_sge{};
+        atomic_sge.addr = reinterpret_cast<uintptr_t>(result);
+        atomic_sge.length = sizeof(uint64_t);
+        atomic_sge.lkey = mr->lkey;
+        ibv_send_wr atomic_wr{};
+        atomic_wr.wr_id = encode(Tag::Faa, peer, id);
+        atomic_wr.sg_list = &atomic_sge;
+        atomic_wr.num_sge = 1;
+        atomic_wr.opcode = IBV_WR_ATOMIC_FETCH_AND_ADD;
+        atomic_wr.send_flags = IBV_SEND_SIGNALED;
+        atomic_wr.wr.atomic.remote_addr = c.remote.base + offset;
+        atomic_wr.wr.atomic.rkey = c.remote.rkey;
+        atomic_wr.wr.atomic.compare_add = increment;
+
+        ibv_sge read_sge{};
+        ibv_send_wr read_wr{};
+        if (!prefetched.empty()) {
+            verify_remote(peer, read_offset, prefetched.size_bytes());
+            if (prefetched.size_bytes() > UINT32_MAX ||
+                !is_local(prefetched.data(), prefetched.size_bytes()))
+                throw std::invalid_argument("prefetch result is not registered or is too large");
+            read_sge.addr = reinterpret_cast<uintptr_t>(prefetched.data());
+            read_sge.length = static_cast<uint32_t>(prefetched.size_bytes());
+            read_sge.lkey = mr->lkey;
+            read_wr.wr_id = encode(Tag::Read, peer, id);
+            read_wr.sg_list = &read_sge;
+            read_wr.num_sge = 1;
+            read_wr.opcode = IBV_WR_RDMA_READ;
+            read_wr.send_flags = IBV_SEND_SIGNALED;
+            read_wr.wr.rdma.remote_addr = c.remote.base + read_offset;
+            read_wr.wr.rdma.rkey = c.remote.rkey;
+            // Separate result buffers and in-order requester completion let the
+            // READ be speculative. The caller checks the queue entry's ticket.
+            atomic_wr.send_flags = 0;
+            atomic_wr.next = &read_wr;
+        }
+        ibv_send_wr* bad = nullptr;
+        check(!ibv_post_send(c.qp, &atomic_wr, &bad), "post FAA or FAA/READ batch");
+        c.unsignaled_posted = 0;
+    }
     void verify_remote(NodeId peer, size_t offset, size_t length) {
         auto& c = conn(peer);
         if (!connected || offset > c.remote.bytes || length > c.remote.bytes - offset)
@@ -587,15 +637,20 @@ void Transport::send_batch(NodeId peer, std::span<const Message> messages,
 }
 void Transport::read_word(NodeId peer, uint64_t* result, size_t offset,
                           WorkId id) {
+    if ((offset % 8) || (reinterpret_cast<uintptr_t>(result) % 8))
+        throw std::invalid_argument("unaligned word READ");
+    read(peer, result, sizeof(uint64_t), offset, id);
+}
+void Transport::read(NodeId peer, void* result, size_t bytes, size_t offset,
+                     WorkId id) {
     auto& x = *impl_;
-    x.verify_remote(peer, offset, sizeof(uint64_t));
-    if ((offset % 8) || !x.is_local(result, sizeof(uint64_t)) ||
-        (reinterpret_cast<uintptr_t>(result) % 8))
-        throw std::invalid_argument("READ result and remote offset must be aligned");
+    x.verify_remote(peer, offset, bytes);
+    if (!bytes || bytes > std::numeric_limits<uint32_t>::max() || !x.is_local(result, bytes))
+        throw std::invalid_argument("invalid registered READ destination or length");
     auto& c = x.conn(peer);
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uintptr_t>(result);
-    sge.length = sizeof(uint64_t); sge.lkey = x.mr->lkey;
+    sge.length = static_cast<uint32_t>(bytes); sge.lkey = x.mr->lkey;
     ibv_send_wr wr{}, *bad = nullptr;
     wr.wr_id = encode(Tag::Read, peer, id);
     wr.sg_list = &sge; wr.num_sge = 1;
@@ -625,6 +680,16 @@ void Transport::compare_swap(NodeId peer, uint64_t* result, size_t offset,
     wr.wr.atomic.rkey = x.conn(peer).remote.rkey;
     wr.wr.atomic.compare_add = expected; wr.wr.atomic.swap = desired;
     check(!ibv_post_send(x.conn(peer).qp, &wr, &bad), "post CAS");
+}
+void Transport::fetch_add(NodeId peer, uint64_t* result, size_t offset,
+                          uint64_t increment, WorkId id) {
+    impl_->post_faa(peer, result, offset, increment, id);
+}
+void Transport::fetch_add_read(NodeId peer, uint64_t* result, size_t offset,
+                               uint64_t increment, std::span<uint64_t> prefetched,
+                               size_t read_offset, WorkId id) {
+    if (prefetched.empty()) throw std::invalid_argument("empty FAA/READ prefetch");
+    impl_->post_faa(peer, result, offset, increment, id, prefetched, read_offset);
 }
 void Transport::poll_into(std::vector<Completion>& result, int batch) {
     poll_on_cq(result, batch, PollGroup::Default, 0);
@@ -695,6 +760,11 @@ void Transport::poll_on_cq(std::vector<Completion>& result, int batch,
         case Tag::Send: c.kind = CompletionKind::Send; break;
         case Tag::Write: c.kind = CompletionKind::Write; break;
         case Tag::Cas: c.kind = CompletionKind::CompareSwap; break;
+        case Tag::Faa:
+            if (w.opcode != IBV_WC_FETCH_ADD)
+                throw std::runtime_error("unexpected FAA completion opcode");
+            c.kind = CompletionKind::FetchAdd;
+            break;
         case Tag::Read:
             if (w.opcode != IBV_WC_RDMA_READ)
                 throw std::runtime_error("unexpected READ completion opcode");

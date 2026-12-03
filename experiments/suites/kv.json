@@ -1,0 +1,17 @@
+{
+  "name": "indexed-kv",
+  "backends": ["cas", "mu", "handoff", "declock", "shiftlock"],
+  "locks": 128,
+  "key_bytes": 256,
+  "value_bytes": 4096,
+  "kv_get_percentages": [0, 100, 50],
+  "distributions": ["uniform"],
+  "workers": [1],
+  "outstanding": [1],
+  "replicas": 3,
+  "warmup_seconds": 1,
+  "duration_seconds": 3,
+  "watchdog_seconds": 60,
+  "repetitions": 1,
+  "seed": 2026
+}

@@ -24,6 +24,22 @@ class TestExperiment(unittest.TestCase):
         self.assertEqual(self.topo.by_id(8).rdma_ip, "10.10.1.8")
         self.assertIn("1@10.10.1.1", self.topo.peers_arg())
 
+    def test_kv_cases(self):
+        kv = json.loads((ROOT / "experiments/suites/kv.json").read_text())
+        trials = list(cases(kv))
+        self.assertEqual({(c["backend"], c["kv_get_percent"]) for c in trials},
+                         {(backend, pct) for backend in ("cas", "mu", "handoff", "declock", "shiftlock")
+                          for pct in (0, 50, 100)})
+        for node in self.topo.nodes:
+            args = process_command(self.topo, node, kv, trials[0])
+            for option in ("--kv-get-percent=0", "--key-bytes=256", "--value-bytes=4096"):
+                self.assertIn(option, args)
+        for invalid in (dict(kv_get_percentages=[101]), dict(value_bytes=1 << 24),
+                        dict(key_bytes=(16 << 20) // kv["locks"], value_bytes=1),
+                        dict(critical_section_ops=0)):
+            with self.assertRaises(ValueError):
+                list(cases(dict(kv, **invalid)))
+
     def test_case_count(self):
         self.assertEqual(len(list(cases(self.suite))), 3 * 3 * 2 * 5 * 5)
 

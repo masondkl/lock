@@ -1,0 +1,46 @@
+{
+  "name": "sharding",
+  "backends": [
+    "cas",
+    "declock",
+    "mu",
+    "handoff"
+  ],
+  "locks": 10000,
+  "distributions": [
+    "zipf_0.5",
+    "zipf_0.99"
+  ],
+  "workers": [
+    4
+  ],
+  "outstanding": [
+    4
+  ],
+  "replicas": 3,
+  "critical_section_ops": 1,
+  "mu_lanes": 4,
+  "prepared_window": 64,
+  "replication_batch": 16,
+  "warmup_seconds": 1,
+  "duration_seconds": 3,
+  "watchdog_seconds": 35,
+  "repetitions": 3,
+  "seed": 2026,
+  "latency_sample_capacity": 10000000,
+  "key_bytes": 16,
+  "value_bytes": 100,
+  "kv_get_percentages": [
+    50
+  ],
+  "placements": [
+    [
+      1,
+      0
+    ],
+    [
+      3,
+      0
+    ]
+  ]
+}

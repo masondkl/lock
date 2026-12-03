@@ -30,16 +30,22 @@ int main(int argc, char** argv) {
         cfg.self = net_cfg.self;
         cfg.replicas = ids(opt.list("replicas"));
         cfg.backend = lock::parse_backend(opt.require("backend"));
+        cfg.client_count = opt.list("clients").size();
         cfg.mu_lanes = opt.number("mu-lanes", 1);
         if (cfg.mu_lanes < 1 || cfg.mu_lanes > 8)
             throw std::invalid_argument("mu-lanes must be 1..8");
-        if (cfg.backend == lock::Backend::Cas && cfg.mu_lanes != 1)
-            throw std::invalid_argument("CAS does not use Mu lanes");
-        if (cfg.backend != lock::Backend::Cas) {
+        if (!lock::uses_replicated_log(cfg.backend) && cfg.mu_lanes != 1)
+            throw std::invalid_argument("only Mu and Handoff use Mu lanes");
+        if (lock::uses_replicated_log(cfg.backend)) {
             net_cfg.replication_lanes = cfg.mu_lanes;
             net_cfg.client_lane_peers = {cfg.replicas.front()};
         }
         cfg.lock_count = opt.number("locks", 1000);
+        if (opt.has("kv-get-percent")) cfg.kv_get_percent = opt.number("kv-get-percent", 0);
+        cfg.kv_shards = opt.number("kv-shards", 1);
+        cfg.local_lock = opt.number("local-lock", 0) != 0;
+        cfg.key_bytes = opt.number("key-bytes", cfg.key_bytes);
+        cfg.value_bytes = opt.number("value-bytes", cfg.value_bytes);
         cfg.critical_section_ops = opt.number("critical-section-ops", 1);
         if (cfg.critical_section_ops > 1)
             throw std::invalid_argument("critical-section-ops must be 0 or 1");
