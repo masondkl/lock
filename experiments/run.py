@@ -30,6 +30,9 @@ def cases(suite: dict):
         raise ValueError("unknown backend")
     locks = suite["locks"]
     critical_section_ops = suite.get("critical_section_ops", 1)
+    cohort = suite.get("local_cohort_max", 1)
+    if type(cohort) is not int or not 1 <= cohort <= 16:
+        raise ValueError("local_cohort_max must be 1..16")
     if type(locks) is not int or not 1 <= locks <= 10000:
         raise ValueError("locks must be an integer in 1..10000")
     if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
@@ -64,6 +67,7 @@ def cases(suite: dict):
         yield dict(backend=backend, distribution=distribution,
                    workers=workers, outstanding=outstanding, repeat=repeat,
                    locks=locks, critical_section_ops=critical_section_ops,
+                   **({"local_cohort_max": cohort} if backend == "declock" else {}),
                    **({"kv_get_percent": mix, "key_bytes": key_bytes, "kv_shards": shards, "local_lock": int(local),
                        "value_bytes": value_bytes} if mix is not None else {}),
                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
@@ -89,6 +93,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
             common.append(arg("local-lock", case.get("local_lock", 0)))
     if node.role == "client":
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
+        if case["backend"] == "declock":
+            common.append(arg("local-cohort-max", case.get("local_cohort_max", 1)))
         if "latency_sample_capacity" in suite:
             common.append(arg("latency-sample-capacity", suite["latency_sample_capacity"]))
     if node.role == "replica" and suite.get("profile_leader", False):
@@ -204,6 +210,12 @@ def parse_client_results(clients, logs, suite, case):
         count = record.get("completed")
         if type(count) is not int or count < 0:
             raise ValueError(f"invalid completion count from node {node_id}")
+        if case["backend"] == "declock":
+            cap = case.get("local_cohort_max", 1)
+            local, remote = record.get("local_pairs_total"), record.get("remote_pairs_total")
+            if (record.get("local_cohort_max") != cap or type(local) is not int or type(remote) is not int
+                    or min(local, remote) < 0 or local > remote * (cap - 1) or count > local + remote):
+                raise ValueError(f"invalid DecLock cohort accounting from node {node_id}")
         # An exclusive tail contender may drain only after the measured window.
         if count == 0 and case["backend"] not in ("declock", "shiftlock"):
             raise ValueError(f"no completed pairs from node {node_id}")
@@ -231,6 +243,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
         name += f"-get{case['kv_get_percent']}-key{case['key_bytes']}-value{case['value_bytes']}"
     if "kv_get_percent" in case:
         name += f"-shards{case.get('kv_shards', 1)}-local{case.get('local_lock', 0)}"
+    if case.get("local_cohort_max", 1) > 1:
+        name += f"-cohort{case['local_cohort_max']}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -269,6 +283,10 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                     line for line in logs[topo.replicas[0]].splitlines()
                     if line.startswith(prefix)]
             manifest["summary"] = summarize(case, results)
+            if case["backend"] == "declock":
+                manifest["summary"]["local_cohort_max"] = case["local_cohort_max"]
+                for field in ("local_pairs_total", "remote_pairs_total"):
+                    manifest["summary"][field] = sum(r[field] for r in results)
             if "kv_get_percent" in case:
                 manifest["summary"].update({key: case[key] for key in KV_SETTINGS})
                 manifest["summary"].update({key: sum(r[key] for r in results) for key in ("gets", "sets")})
@@ -319,6 +337,8 @@ def main() -> int:
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--only-backend", choices=BACKENDS)
+    ap.add_argument("--local-cohort-max", type=int, choices=range(1, 17), metavar="1..16",
+                    help="Maximum same-host operations per DecLock acquisition (default 1)")
     ap.add_argument("--max-trials", type=int)
     ap.add_argument("--locks", type=int, choices=range(1, 1001),
                     metavar="1..10000", help="Override number of locks")
@@ -359,6 +379,8 @@ def main() -> int:
     if args.critical_section_ops is not None:
         suite["critical_section_ops"] = args.critical_section_ops
     suite.setdefault("critical_section_ops", 1)
+    if args.local_cohort_max is not None:
+        suite["local_cohort_max"] = args.local_cohort_max
     if args.kv_get_percent is not None:
         suite["kv_get_percentages"] = [args.kv_get_percent]
     for key in ("key_bytes", "value_bytes"):
@@ -450,6 +472,8 @@ def main() -> int:
     valid = []
     with (output_dir / "summary.csv").open("w", newline="") as output:
         fields = SUMMARY_FIELDS
+        if any(c.get("backend") == "declock" for c in all_cases):
+            fields += ("local_cohort_max", "local_pairs_total", "remote_pairs_total")
         if "kv_get_percentages" in suite and not args.smoke:
             fields += (*KV_SETTINGS, "gets", "sets")
         writer = csv.DictWriter(output, fieldnames=fields)

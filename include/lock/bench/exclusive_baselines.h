@@ -13,6 +13,7 @@ namespace lock::exclusive {
 
 constexpr unsigned kWorkerBits = 8;
 constexpr size_t kMaxWorkers = size_t{1} << kWorkerBits;
+constexpr unsigned kMaxLocalCohort = 16;
 
 // CQL uses a single FAA word: a 40-bit queue head and a 24-bit occupancy.
 // Each 8-byte ring slot holds a 40-bit ticket and a 24-bit client route.
@@ -32,6 +33,7 @@ struct Layout {
         if (protocol == Backend::DecLock) ring = std::bit_ceil(max_pending);
     }
 
+    size_t scratch_words() const { return protocol == Backend::DecLock ? 2 : 1; }
     size_t bytes_per_lock() const { return (1 + ring) * sizeof(uint64_t); }
     size_t header(LockId id) const { return rdma::kLogOffset + id * bytes_per_lock(); }
     size_t index(uint64_t ticket) const { return ticket & (ring - 1); }
@@ -43,15 +45,24 @@ struct Layout {
 class Client {
 public:
     Client(rdma::Transport& net, size_t workers, Layout layout,
-           std::function<void(size_t)> on_acquire, std::function<void(size_t)> on_release)
+           std::function<void(size_t)> on_acquire, std::function<void(size_t)> on_release,
+           size_t lock_count, size_t local_cohort_max)
         : net_(net), self_(net.self()), layout_(layout), workers_(workers),
-          on_acquire_(std::move(on_acquire)), on_release_(std::move(on_release)) {
+          on_acquire_(std::move(on_acquire)), on_release_(std::move(on_release)),
+          local_cohort_max_(local_cohort_max) {
         if (!workers || workers > kMaxWorkers)
             throw std::invalid_argument("invalid exclusive benchmark client layout");
+        if (!local_cohort_max || local_cohort_max > kMaxLocalCohort ||
+            (local_cohort_max > 1 && (layout.protocol != Backend::DecLock || !lock_count)))
+            throw std::invalid_argument("invalid DecLock local cohort setting");
+        if (local_cohort_max > 1) local_queues_.resize(lock_count);
         scratch_ = static_cast<uint64_t*>(
-            net_.allocate(workers * layout_.bytes_per_lock(), 64));
+            net_.allocate(workers * layout_.scratch_words() * sizeof(uint64_t), 64));
         local_messages_.reserve(2 * workers);
     }
+
+    uint64_t local_pairs_total() const { return local_pairs_total_; }
+    uint64_t remote_pairs_total() const { return remote_pairs_total_; }
 
     void submit(size_t slot, LockId lock, NodeId memory) {
         auto& w = workers_[slot];
@@ -61,9 +72,18 @@ public:
         w.offset = layout_.header(lock);
 
         if (layout_.protocol == Backend::DecLock) {
-            w.phase = Phase::CqlEnqueue;
-            w.grant_seen = false;
-            net_.fetch_add(w.memory, result(slot), w.offset, 1, work_id(slot));
+            if (!local_queues_.empty()) {
+                auto& queue = local_queues_.at(lock);
+                if (queue.owner != kNoSlot) {
+                    w.phase = Phase::LocalWait;
+                    if (queue.tail == kNoSlot) queue.head = slot;
+                    else workers_[queue.tail].next_local = slot;
+                    queue.tail = slot;
+                    return;
+                }
+                queue.owner = slot;
+            }
+            start_cql(slot);
         } else {
             w.request = make_request_id(self_, (++w.generation << kWorkerBits) | slot);
             w.successor = 0;
@@ -79,11 +99,27 @@ public:
         if (w.phase != Phase::Held) throw std::logic_error("release without ownership");
 
         if (layout_.protocol == Backend::DecLock) {
-            w.phase = Phase::CqlDequeue;
-            // Adding 2^24-1 decrements nonzero occupancy and advances the head.
-            net_.fetch_add_read(w.memory, result(slot), w.offset, kRouteMask,
-                                {result(slot) + 1, layout_.ring},
-                                w.offset + sizeof(uint64_t), work_id(slot));
+            if (!local_queues_.empty()) {
+                const size_t owner = local_queues_[w.lock].owner;
+                const auto next = std::exchange(w.next_local, kNoSlot);
+                if (slot != owner) {
+                    ++local_pairs_total_;
+                    w.phase = Phase::Idle;
+                    on_release_(slot);
+                }
+                if (next != kNoSlot) {
+                    workers_[next].phase = Phase::Held;
+                    on_acquire_(next);
+                    return;
+                }
+                slot = owner;
+            }
+            auto& owner = workers_[slot];
+            owner.phase = Phase::CqlDequeue;
+            // The representative keeps its ticket until the last data completion.
+            net_.fetch_add_read(owner.memory, result(slot), owner.offset, kRouteMask,
+                                {result(slot) + 1, 1}, layout_.entry(owner.lock, owner.ticket + 1),
+                                work_id(slot));
         } else if (w.successor) {
             shift_grant(slot);
         } else {
@@ -122,10 +158,17 @@ public:
 
 private:
     enum class Phase {
-        Idle, Held, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
+        Idle, Held, LocalWait, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
         ShiftEnqueue, ShiftWaitGrant, ShiftClear, ShiftWaitSuccessor
     };
+    static constexpr uint16_t kNoSlot = kMaxWorkers;
+    struct LocalQueue {
+        uint16_t owner = kNoSlot;
+        uint16_t head = kNoSlot;
+        uint16_t tail = kNoSlot;
+    };
     struct Worker {
+        uint16_t next_local = kNoSlot;
         Phase phase = Phase::Idle;
         LockId lock = 0;
         NodeId memory = 0;
@@ -139,12 +182,38 @@ private:
     };
 
     static WorkId work_id(size_t slot) { return slot + 1; }
-    uint64_t* result(size_t slot) { return scratch_ + slot * (1 + layout_.ring); }
+    uint64_t* result(size_t slot) { return scratch_ + slot * layout_.scratch_words(); }
+
+    void start_cql(size_t slot) {
+        auto& w = workers_[slot];
+        w.phase = Phase::CqlEnqueue;
+        w.grant_seen = false;
+        net_.fetch_add(w.memory, result(slot), w.offset, 1, work_id(slot));
+    }
+
+    uint16_t pop_local(LocalQueue& queue) {
+        const auto slot = queue.head;
+        if (slot != kNoSlot) {
+            auto& w = workers_[slot];
+            queue.head = w.next_local;
+            if (queue.head == kNoSlot) queue.tail = kNoSlot;
+            w.next_local = kNoSlot;
+        }
+        return slot;
+    }
 
     void finish(size_t slot) {
         auto& w = workers_[slot];
         w.phase = Phase::Idle;
         on_release_(slot);
+        if (layout_.protocol == Backend::DecLock) {
+            ++remote_pairs_total_;
+            if (!local_queues_.empty()) {
+                auto& queue = local_queues_[w.lock];
+                queue.owner = pop_local(queue);
+                if (queue.owner != kNoSlot) start_cql(queue.owner);
+            }
+        }
     }
 
     void send_to(NodeId dest, const Message& m) {
@@ -156,6 +225,17 @@ private:
     }
 
     void acquired(size_t slot) {
+        if (!local_queues_.empty()) {
+            auto& queue = local_queues_[workers_[slot].lock];
+            // Seal the bounded FIFO prefix at grant, as in the upstream empty-section
+            // benchmark. Here each member must finish its own transfer before the next.
+            size_t previous = slot;
+            for (size_t served = 1; served < local_cohort_max_ && queue.head != kNoSlot; ++served) {
+                const auto next = pop_local(queue);
+                workers_[previous].next_local = next;
+                previous = next;
+            }
+        }
         workers_[slot].phase = Phase::Held;
         on_acquire_(slot);
     }
@@ -171,11 +251,11 @@ private:
             const uint64_t head = old >> kRouteBits;
             if (pending >= layout_.ring || head + pending >= kTicketLimit - 1)
                 throw std::runtime_error("CQL ring or ticket overflow");
+            w.ticket = head + pending;
             if (!pending) {
                 acquired(slot);
                 return;
             }
-            w.ticket = head + pending;
             w.phase = Phase::CqlPublish;
             const uint64_t entry = (w.ticket << kRouteBits) |
                                    (static_cast<uint64_t>(self_) << kWorkerBits) | slot;
@@ -192,11 +272,12 @@ private:
             if (kind != CompletionKind::Read) break;
             const uint64_t old = *result(slot);
             const uint64_t pending = old & kRouteMask;
-            if (!pending) throw std::runtime_error("dequeued an empty CQL ring");
+            if (!pending || (old >> kRouteBits) != w.ticket)
+                throw std::runtime_error("CQL release did not match queue head");
             if (pending == 1) finish(slot);
             else {
-                w.next_ticket = (old >> kRouteBits) + 1;
-                cql_grant_or_refetch(slot, result(slot)[1 + layout_.index(w.next_ticket)]);
+                w.next_ticket = w.ticket + 1;
+                cql_grant_or_refetch(slot, result(slot)[1]);
             }
             return;
         }
@@ -308,6 +389,9 @@ private:
     uint64_t* scratch_ = nullptr;
     std::function<void(size_t)> on_acquire_, on_release_;
     std::vector<Message> local_messages_;
+    size_t local_cohort_max_;
+    std::vector<LocalQueue> local_queues_;
+    uint64_t local_pairs_total_ = 0, remote_pairs_total_ = 0;
 };
 
 } // namespace lock::exclusive

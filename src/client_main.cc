@@ -31,6 +31,10 @@ int main(int argc, char** argv) {
         cfg.replicas = ids(opt.list("replicas"));
         cfg.backend = lock::parse_backend(opt.require("backend"));
         cfg.client_count = opt.list("clients").size();
+        cfg.local_cohort_max = opt.number("local-cohort-max", 1);
+        if (!cfg.local_cohort_max || cfg.local_cohort_max > lock::exclusive::kMaxLocalCohort ||
+            (cfg.local_cohort_max > 1 && cfg.backend != lock::Backend::DecLock))
+            throw std::invalid_argument("local-cohort-max must be 1..16 and only DecLock supports values above 1");
         cfg.mu_lanes = opt.number("mu-lanes", 1);
         if (cfg.mu_lanes < 1 || cfg.mu_lanes > 8)
             throw std::invalid_argument("mu-lanes must be 1..8");

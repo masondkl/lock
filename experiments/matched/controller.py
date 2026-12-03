@@ -81,15 +81,15 @@ def ordered_cases(suite):
         singles = [c for c in stock_cases(suite) if c['repeat'] == rep]
         rng.shuffle(singles)
         for base in singles:
-            modes = list(suite['placements'])
+            modes = list(suite['cohort_limits'])
             rng.shuffle(modes)
-            for shards, local in modes:
-                yield dict(base, kv_shards=shards, local_lock=local)
+            for cap in modes:
+                yield dict(base, local_cohort_max=cap)
 def new_cases(suite):
     # On a resumed suite, reuse complete measurements from this experiment.
     # A trial only qualifies after the wrapper has collected its final NIC counters.
     done = set()
-    fields = ('backend','distribution','repeat','locks','kv_shards','local_lock','ordering_shards','workers','outstanding','kv_get_percent','key_bytes','value_bytes')
+    fields = ('backend','distribution','repeat','locks','local_cohort_max','kv_shards','local_lock','ordering_shards','workers','outstanding','kv_get_percent','key_bytes','value_bytes')
     def key(c):
         return tuple(c.get(f,1 if f == 'ordering_shards' else None) for f in fields)
     for path in run.ROOT.glob('results/*/*/manifest.json'):

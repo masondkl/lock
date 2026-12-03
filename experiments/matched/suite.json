@@ -1,10 +1,7 @@
 {
-  "name": "sharding",
+  "name": "declock-cohort",
   "backends": [
-    "cas",
-    "declock",
-    "mu",
-    "handoff"
+    "declock"
   ],
   "locks": 10000,
   "distributions": [
@@ -33,14 +30,10 @@
   "kv_get_percentages": [
     50
   ],
-  "placements": [
-    [
-      1,
-      0
-    ],
-    [
-      3,
-      0
-    ]
+  "kv_shards": 3,
+  "local_lock": false,
+  "cohort_limits": [
+    1,
+    4
   ]
 }

@@ -78,7 +78,8 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
                 throw std::invalid_argument("exclusive lock table exceeds remote memory");
         exclusive_.emplace(net_, ops_.size(), layout,
                            [this](size_t slot) { begin_critical_section(slot); },
-                           [this](size_t slot) { complete(slot); });
+                           [this](size_t slot) { complete(slot); },
+                           cfg_.lock_count, cfg_.local_cohort_max);
         // Lock WRs use slot + 1. Keep the workload's data WRs disjoint.
         next_work_ = ops_.size() + 1;
     }
@@ -714,6 +715,10 @@ void ClientEngine::print_result() {
                   << ",\"kv_get_percent\":" << *cfg_.kv_get_percent
                   << ",\"key_bytes\":" << cfg_.key_bytes << ",\"value_bytes\":" << cfg_.value_bytes
                   << ",\"gets\":" << completed_gets_ << ",\"sets\":" << completed_ - completed_gets_;
+    if (cfg_.backend == Backend::DecLock)
+        std::cout << ",\"local_cohort_max\":" << cfg_.local_cohort_max
+                  << ",\"local_pairs_total\":" << exclusive_->local_pairs_total()
+                  << ",\"remote_pairs_total\":" << exclusive_->remote_pairs_total();
     std::cout << "}" << std::endl;
 }
 } // namespace lock

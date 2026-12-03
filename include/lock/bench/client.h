@@ -20,6 +20,7 @@ struct ClientConfig {
     std::vector<NodeId> replicas;
     size_t lock_count = 1000;
     size_t client_count = 0; // Used to size the exclusive queue for all clients.
+    size_t local_cohort_max = 1;
     size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte WRITE
     std::optional<uint64_t> kv_get_percent;
     size_t kv_shards = 1;
