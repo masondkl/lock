@@ -64,7 +64,7 @@ def cases(suite: dict):
         yield dict(backend=backend, distribution=distribution,
                    workers=workers, outstanding=outstanding, repeat=repeat,
                    locks=locks, critical_section_ops=critical_section_ops,
-                   **({"kv_get_percent": mix, "key_bytes": key_bytes, "kv_shards": shards, "local_lock": int(local),
+                   **({"kv_get_percent": mix, "key_bytes": key_bytes, "kv_shards": shards, "ordering_shards": suite.get("ordering_shards", 1), "local_lock": int(local),
                        "value_bytes": value_bytes} if mix is not None else {}),
                    handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)))
 
@@ -85,6 +85,7 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     if "kv_get_percent" in case:
         common.extend(arg(key.replace("_", "-"), case[key]) for key in KV_SETTINGS)
         common.append(arg("kv-shards", case.get("kv_shards", 1)))
+        common.append(arg("ordering-shards", case.get("ordering_shards", 1)))
         if node.role == "client":
             common.append(arg("local-lock", case.get("local_lock", 0)))
     if node.role == "client":
@@ -230,7 +231,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     if "kv_get_percent" in case:
         name += f"-get{case['kv_get_percent']}-key{case['key_bytes']}-value{case['value_bytes']}"
     if "kv_get_percent" in case:
-        name += f"-shards{case.get('kv_shards', 1)}-local{case.get('local_lock', 0)}"
+        name += f"-shards{case.get('kv_shards', 1)}-local{case.get('local_lock', 0)}-leaders{case.get('ordering_shards', 1)}"
     folder = f"{remote_dir}/runs/{name}"
     result_dir = output_dir / name
     result_dir.mkdir(parents=True, exist_ok=True)

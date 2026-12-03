@@ -83,8 +83,8 @@ def ordered_cases(suite):
         for base in singles:
             modes = list(suite['placements'])
             rng.shuffle(modes)
-            for shards, local in modes:
-                yield dict(base, kv_shards=shards, local_lock=local)
+            for shards, local, leaders in modes:
+                yield dict(base, kv_shards=shards, local_lock=local, ordering_shards=leaders)
 def new_cases(suite):
     # On a resumed suite, reuse complete measurements from this experiment.
     # A trial only qualifies after the wrapper has collected its final NIC counters.
@@ -103,16 +103,16 @@ stock_parse = run.parse_client_results
 def checked_results(clients, logs, suite, case):
     rows = stock_parse(clients, logs, suite, case)
     for row in rows:
-        for field in ('kv_shards', 'local_lock'):
+        for field in ('kv_shards', 'local_lock', 'ordering_shards'):
             if row.get(field) != case[field]:
                 raise ValueError(f"client mode mismatch for {field}")
     return rows
 run.parse_client_results = checked_results
 
 stock_summary = run.summarize
-run.SUMMARY_FIELDS += ('kv_shards','local_lock')
+run.SUMMARY_FIELDS += ('kv_shards','local_lock','ordering_shards')
 def summarize(case, records):
-    return dict(stock_summary(case, records), kv_shards=case['kv_shards'], local_lock=case['local_lock'])
+    return dict(stock_summary(case, records), kv_shards=case['kv_shards'], local_lock=case['local_lock'], ordering_shards=case['ordering_shards'])
 run.summarize = summarize
 
 stock_run = run.run_case

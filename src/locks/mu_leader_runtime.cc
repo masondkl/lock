@@ -142,13 +142,13 @@ void mu_communication_loop(
     bool profile, size_t lane, size_t lane_count,
     std::atomic<bool>& started, size_t communication_batch) {
     // Each worker owns client-facing QPs and CQ for exactly one lane.
-    // Only lane zero runs Ready/Stop barriers.
+    // The first lane on each owner runs its Ready/Stop barriers.
     std::vector<rdma::Completion> completions;
     completions.reserve(64);
     std::set<NodeId> ready, finished;
     LeaderResponseBatch responses(net, self, clients, lane, lane_count, communication_batch);
     while (!s.stopped.load(std::memory_order_acquire)) {
-        if (lane == 0) {
+        if (&s == lanes.front().get()) {
             for (const auto& shard : lanes)
                 if (shard->failed.load(std::memory_order_acquire))
                     std::rethrow_exception(shard->failure);
@@ -166,7 +166,7 @@ void mu_communication_loop(
             if (m.sender != c.peer)
                 throw std::runtime_error("Mu client sender mismatch");
             const Kind kind = message_kind(m);
-            if (kind == Kind::Ready && lane == 0 &&
+            if (kind == Kind::Ready && &s == lanes.front().get() &&
                 !started.load(std::memory_order_acquire)) {
                 if (std::find(clients.begin(), clients.end(), c.peer) == clients.end() ||
                     !ready.insert(c.peer).second)
@@ -174,16 +174,16 @@ void mu_communication_loop(
                 if (ready.size() == clients.size()) {
                     started.store(true, std::memory_order_release);
                     for (NodeId id : clients)
-                        net.send(id, message(Kind::Ready, self), 0, true, 0);
+                        net.send(id, message(Kind::Ready, self), 0, true, lane);
                 }
-            } else if (kind == Kind::Stop && lane == 0 &&
+            } else if (kind == Kind::Stop && &s == lanes.front().get() &&
                        started.load(std::memory_order_acquire)) {
                 if (std::find(clients.begin(), clients.end(), c.peer) == clients.end() ||
                     !finished.insert(c.peer).second)
                     throw std::runtime_error("invalid Mu shutdown");
                 if (finished.size() == clients.size())
                     for (NodeId id : clients)
-                        net.send(id, message(Kind::Stop, self), 0, true, 0);
+                        net.send(id, message(Kind::Stop, self), 0, true, lane);
             } else if ((kind == Kind::Acquire || kind == Kind::Release) &&
                        started.load(std::memory_order_acquire)) {
                 if (std::find(clients.begin(), clients.end(), c.peer) == clients.end() ||
@@ -214,7 +214,9 @@ void run_mu_leader(rdma::Transport& net, NodeId self,
                    const std::vector<NodeId>& clients, size_t lock_count,
                    size_t inflight_window, bool profile,
                    size_t lane_count, size_t replication_batch,
-                        size_t communication_batch) {
+                        size_t communication_batch, size_t first_lane, size_t owners) {
+    if (!owners || owners > lane_count || first_lane >= owners)
+        throw std::invalid_argument("invalid ordering shard assignment");
     if (!replication_batch || replication_batch > MuCompactLog::max_batch ||
         !communication_batch || communication_batch > LeaderResponseBatch::drain_limit)
         throw std::invalid_argument("invalid leader batch size");
@@ -224,20 +226,22 @@ void run_mu_leader(rdma::Transport& net, NodeId self,
     std::vector<std::thread> workers;
     lanes.reserve(lane_count);
     workers.reserve(2 * lane_count - 1);
-    for (size_t lane = 0; lane < lane_count; ++lane)
+    for (size_t lane = first_lane; lane < lane_count; lane += owners)
         lanes.push_back(std::make_unique<Shared>());
     std::atomic<bool> started{false};
     // Join workers before destroying their shared start flag.
     JoinWorkers join{lanes, workers};
-    for (size_t lane = 0; lane < lane_count; ++lane) {
-        Shared* shard = lanes[lane].get();
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const size_t lane = first_lane + i * owners;
+        Shared* shard = lanes[i].get();
         workers.emplace_back([&, shard, lane] {
             replication_loop(*shard, net, replicas, lock_count, inflight_window,
                              profile, lane, lane_count, replication_batch);
         });
     }
-    for (size_t lane = 1; lane < lane_count; ++lane) {
-        Shared* shard = lanes[lane].get();
+    for (size_t i = 1; i < lanes.size(); ++i) {
+        const size_t lane = first_lane + i * owners;
+        Shared* shard = lanes[i].get();
         workers.emplace_back([&, shard, lane] {
             try {
                 mu_communication_loop(*shard, lanes, net, self,
@@ -247,8 +251,8 @@ void run_mu_leader(rdma::Transport& net, NodeId self,
             }
         });
     }
-    // Lane zero's control loop owns the start/stop barrier.
+    // Each owner runs its first lane's control loop on the calling thread.
     mu_communication_loop(*lanes.front(), lanes, net, self, clients,
-                    lock_count, profile, 0, lane_count, started, communication_batch);
+                    lock_count, profile, first_lane, lane_count, started, communication_batch);
 }
 } // namespace lock

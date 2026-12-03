@@ -36,9 +36,13 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("mu-lanes must be 1..8");
         if (!lock::uses_replicated_log(cfg.backend) && cfg.mu_lanes != 1)
             throw std::invalid_argument("only Mu and Handoff use Mu lanes");
+        cfg.ordering_shards = opt.number("ordering-shards", 1);
+        if (!cfg.ordering_shards || cfg.ordering_shards > cfg.replicas.size() ||
+            cfg.ordering_shards > cfg.mu_lanes || (cfg.ordering_shards > 1 && !lock::uses_replicated_log(cfg.backend)))
+            throw std::invalid_argument("invalid ordering shard count");
         if (lock::uses_replicated_log(cfg.backend)) {
             net_cfg.replication_lanes = cfg.mu_lanes;
-            net_cfg.client_lane_peers = {cfg.replicas.front()};
+            net_cfg.client_lane_peers.assign(cfg.replicas.begin(), cfg.replicas.begin() + cfg.ordering_shards);
         }
         cfg.lock_count = opt.number("locks", 1000);
         if (opt.has("kv-get-percent")) cfg.kv_get_percent = opt.number("kv-get-percent", 0);

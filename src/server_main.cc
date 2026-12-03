@@ -68,12 +68,17 @@ int main(int argc, char** argv) {
             !cfg.communication_batch || cfg.communication_batch > 64)
             throw std::invalid_argument("invalid leader batch size");
         const bool leader = cfg.self == replicas.front();
+        const size_t ordering_shards = opt.number("ordering-shards", 1);
+        if (!ordering_shards || ordering_shards > replicas.size() || ordering_shards > mu_lanes ||
+            (ordering_shards > 1 && !lock::uses_replicated_log(backend)))
+            throw std::invalid_argument("invalid ordering shard count");
+        const size_t first_lane = std::find(replicas.begin(), replicas.end(), cfg.self) - replicas.begin();
         if (lock::uses_replicated_log(backend)) {
             // Every replica must bootstrap identical per-lane QPs, including
             // passive followers, for the leader's one-sided inline WRITEs.
             cfg.replication_peers = replicas;
             cfg.replication_lanes = mu_lanes;
-            if (leader)
+            if (first_lane < ordering_shards)
                 cfg.client_lane_peers = clients;
         }
         lock::rdma::Transport net(cfg);
@@ -96,18 +101,19 @@ int main(int argc, char** argv) {
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
         if (lock::uses_replicated_log(backend)) {
-            if (leader) {
+            if (first_lane < ordering_shards) {
+                std::cout << "ORDERING first_lane=" << first_lane << " stride=" << ordering_shards << std::endl;
                 if (backend == lock::Backend::Mu)
                     lock::run_mu_leader(net, cfg.self, replicas, clients,
                                         lock_count, mu_inflight_window,
                                         profile_requested, mu_lanes, replication_batch,
-                                             cfg.communication_batch);
+                                             cfg.communication_batch, first_lane, ordering_shards);
                 else
                     lock::run_handoff_leader(net, cfg.self, replicas, clients,
                                              lock_count, opt.number("prepared-window", 8),
                                              handoff_inflight_window,
                                              profile_requested, mu_lanes, replication_batch,
-                                             cfg.communication_batch, gc != 0);
+                                             cfg.communication_batch, gc != 0, first_lane, ordering_shards);
             } else {
                 // Follower NICs accept one-sided header WRITEs autonomously.
                 // No application-side polling in the measured path.

@@ -96,6 +96,13 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
             128, std::min<size_t>(512, ops_.size() * 2));
     }
 }
+NodeId ClientEngine::ordering_node(LockId key) const {
+    if (cfg_.ordering_shards == 1) return cfg_.replicas.front();
+    return cfg_.replicas[lock_lane(key, cfg_.mu_lanes) % cfg_.ordering_shards];
+}
+bool ClientEngine::barrier_peer(NodeId peer, size_t lane) const {
+    return lane < cfg_.ordering_shards && cfg_.replicas[lane] == peer;
+}
 WorkId ClientEngine::track(size_t slot, Purpose purpose) {
     if (next_work_ >= kMarkerTokenBase)
         throw std::runtime_error("client work ID exhausted");
@@ -151,12 +158,12 @@ void ClientEngine::acquire_remote(size_t slot) {
         post_cas(slot);
     } else if (cfg_.backend == Backend::Mu) {
         op.phase = Phase::WaitGrant;
-        net_.send(cfg_.replicas.front(),
+        net_.send(ordering_node(op.lock),
                   message(Kind::Acquire, cfg_.self, op.lock, op.request),
                   0, true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
         op.phase = Phase::WaitOrder;
-        net_.send(cfg_.replicas.front(),
+        net_.send(ordering_node(op.lock),
                   message(Kind::Acquire, cfg_.self, op.lock, op.request),
                   0, true, lock_lane(op.lock, cfg_.mu_lanes));
     }
@@ -217,7 +224,7 @@ void ClientEngine::release(size_t slot) {
         }
         publish_retirement(slot);
     } else if (cfg_.backend == Backend::Mu) {
-        net_.send(cfg_.replicas.front(),
+        net_.send(ordering_node(op.lock),
                   message(Kind::Release, cfg_.self, op.lock, op.request),
                   0, true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
@@ -291,11 +298,12 @@ void ClientEngine::publish_retirement(size_t slot) {
         deliver_handoff(op.request, record);
         if (cfg_.handoff_gc) ++gc_next_reclaimed_;
     }
-    const size_t remote_offset = handoff_marker_offset(
-        net_.remote_memory_bytes(cfg_.replicas.front()), op.log_slot);
-    const WorkId work = kMarkerTokenBase + markers_posted_ + 1;
-    if (!net_.write_inline(cfg_.replicas.front(), op.request, remote_offset, work))
+    const NodeId owner = ordering_node(op.lock);
+    const size_t remote_offset = handoff_marker_offset(net_.remote_memory_bytes(owner), op.log_slot);
+    const WorkId work = kMarkerTokenBase + marker_posted_by_peer_[owner] + 1;
+    if (!net_.write_inline(owner, op.request, remote_offset, work))
         throw std::runtime_error("marker WRITE must be signaled");
+    ++marker_posted_by_peer_[owner];
     ++markers_posted_;
     complete(slot); // Local release is not blocked on marker completion.
 }
@@ -315,7 +323,7 @@ void ClientEngine::handle_order(const rdma::Completion& c) {
         early_next_.erase(found);
         rdma::Completion saved{};
         saved.kind = rdma::CompletionKind::Receive;
-        saved.peer = cfg_.replicas.front(); saved.message = earlier;
+        saved.peer = earlier.sender; saved.message = earlier;
         handle_next(saved);
     }
     if (auto found = early_start_.find(m.request); found != early_start_.end()) {
@@ -323,14 +331,14 @@ void ClientEngine::handle_order(const rdma::Completion& c) {
         early_start_.erase(found);
         rdma::Completion saved{};
         saved.kind = rdma::CompletionKind::Receive;
-        saved.peer = cfg_.replicas.front(); saved.message = earlier;
+        saved.peer = earlier.sender; saved.message = earlier;
         handle_activation(saved);
     } else if (op.predecessor == 0) {
         // A committed predecessor-free ORDER acts as the start signal.
         rdma::Completion synthetic{};
         synthetic.kind = rdma::CompletionKind::Receive;
-        synthetic.peer = cfg_.replicas.front();
-        synthetic.message = message(Kind::Start, cfg_.replicas.front(),
+        synthetic.peer = ordering_node(op.lock);
+        synthetic.message = message(Kind::Start, synthetic.peer,
                                     op.lock, op.request);
         synthetic.message.position = op.position;
         handle_activation(synthetic);
@@ -420,7 +428,7 @@ void ClientEngine::handle_activation(const rdma::Completion& c) {
     if (op.phase != Phase::WaitOrder || op.started || m.position != op.position)
         throw std::runtime_error("duplicate or mismatched activation");
     if (kind == Kind::Start) {
-        if (c.peer != cfg_.replicas.front() || op.predecessor != 0)
+        if (c.peer != ordering_node(op.lock) || op.predecessor != 0)
             throw std::runtime_error("unauthorized START");
     } else {
         if (!op.predecessor || m.other != op.predecessor ||
@@ -433,7 +441,7 @@ void ClientEngine::handle_activation(const rdma::Completion& c) {
 }
 void ClientEngine::handle_next(const rdma::Completion& c) {
     const Message& m = c.message;
-    if (c.peer != cfg_.replicas.front() || message_kind(m) != Kind::Next ||
+    if (c.peer != ordering_node(m.lock_id) || message_kind(m) != Kind::Next ||
         !m.other || m.request == m.other || m.value != m.position + 1)
         throw std::runtime_error("invalid NEXT");
     if (auto it = requests_.find(m.request); it != requests_.end()) {
@@ -478,13 +486,13 @@ void ClientEngine::handle(const rdma::Completion& c) {
         if (c.message.sender != c.peer)
             throw std::runtime_error("message sender mismatch");
         const Kind kind = message_kind(c.message);
-        if (c.peer == cfg_.replicas.front()) {
-            const bool control = kind == Kind::Ready || kind == Kind::Stop;
-            if (control) {
-                if (c.lane != 0)
-                    throw std::runtime_error("barrier reply arrived on data lane");
-            } else if (kind == Kind::RetirementGc) {
+        const bool control = kind == Kind::Ready || kind == Kind::Stop;
+        if (control && !barrier_peer(c.peer, c.lane))
+            throw std::runtime_error("barrier arrived from wrong owner or lane");
+        if (!control && kind != Kind::Handoff) {
+            if (kind == Kind::RetirementGc) {
                 if (!cfg_.handoff_gc || c.lane >= cfg_.mu_lanes ||
+                    c.peer != cfg_.replicas[c.lane % cfg_.ordering_shards] ||
                     c.message.lane != c.lane)
                     throw std::runtime_error("GC on wrong client lane");
             } else if (cfg_.backend != Backend::Cas &&
@@ -494,9 +502,10 @@ void ClientEngine::handle(const rdma::Completion& c) {
         }
         if (kind == Kind::Ready) return;
         if (kind == Kind::Stop) {
-            if (c.peer != cfg_.replicas.front() || !stop_sent_ || server_stopped_)
+            if (!stop_sent_ || stop_acks_[c.peer])
                 throw std::runtime_error("invalid shutdown barrier");
-            server_stopped_ = true;
+            stop_acks_[c.peer] = true;
+            server_stopped_ = ++stop_count_ == cfg_.ordering_shards;
             return;
         }
         if (cfg_.backend == Backend::Handoff) {
@@ -504,8 +513,8 @@ void ClientEngine::handle(const rdma::Completion& c) {
                 handle_activation(c);
                 return;
             }
-            if (c.peer != cfg_.replicas.front())
-                throw std::runtime_error("handoff control from non-leader");
+            if (kind != Kind::RetirementGc && c.peer != ordering_node(c.message.lock_id))
+                throw std::runtime_error("handoff control from non-owner");
             if (kind == Kind::Order) { handle_order(c); return; }
             if (kind == Kind::Start) { handle_activation(c); return; }
             if (kind == Kind::Next) { handle_next(c); return; }
@@ -535,7 +544,7 @@ void ClientEngine::handle(const rdma::Completion& c) {
             }
             throw std::runtime_error("unexpected handoff control message");
         }
-        if (c.peer != cfg_.replicas.front())
+        if (c.peer != ordering_node(c.message.lock_id))
             throw std::runtime_error("unexpected server message");
         auto it = requests_.find(c.message.request);
         if (it == requests_.end()) throw std::runtime_error("unknown request response");
@@ -553,9 +562,11 @@ void ClientEngine::handle(const rdma::Completion& c) {
     }
     if (c.work_id >= kMarkerTokenBase) {
         if (cfg_.backend != Backend::Handoff ||
-            c.kind != rdma::CompletionKind::Write || c.peer != cfg_.replicas.front() ||
-            markers_drained() || c.work_id != kMarkerTokenBase + markers_completed_ + 1)
+            c.kind != rdma::CompletionKind::Write || c.peer >= marker_posted_by_peer_.size() ||
+            marker_completed_by_peer_[c.peer] >= marker_posted_by_peer_[c.peer] ||
+            c.work_id != kMarkerTokenBase + marker_completed_by_peer_[c.peer] + 1)
             throw std::runtime_error("invalid inline marker completion");
+        ++marker_completed_by_peer_[c.peer];
         ++markers_completed_;
         if (!deferred_marker_slots_.empty()) {
             const size_t slot = deferred_marker_slots_.front();
@@ -616,24 +627,26 @@ void ClientEngine::handle(const rdma::Completion& c) {
 void ClientEngine::run() {
     latency_samples_.prepare(LatencySamples::capacity_for(
         cfg_.duration_seconds, cfg_.latency_sample_capacity));
-    const NodeId leader = cfg_.replicas.front();
-    net_.send(leader, message(Kind::Ready, cfg_.self));
+    for (size_t owner = 0; owner < cfg_.ordering_shards; ++owner)
+        net_.send(cfg_.replicas[owner], message(Kind::Ready, cfg_.self), 0, true, owner);
     auto barrier_deadline = Clock::now() + std::chrono::seconds(cfg_.watchdog_seconds);
-    bool barrier = false;
+    std::array<bool, 256> ready{};
+    size_t ready_count = 0;
     std::vector<rdma::Completion> completions;
     completions.reserve(64);
-    while (!barrier && Clock::now() < barrier_deadline) {
+    while (ready_count < cfg_.ordering_shards && Clock::now() < barrier_deadline) {
         net_.poll_into(completions);
         for (const auto& e : completions) {
             if (e.kind == rdma::CompletionKind::Receive) {
-                if (e.peer != leader || e.message.sender != leader ||
+                if (!barrier_peer(e.peer, e.lane) || ready[e.peer] || e.message.sender != e.peer ||
                     message_kind(e.message) != Kind::Ready)
                     throw std::runtime_error("invalid start barrier");
-                barrier = true;
+                ready[e.peer] = true;
+                ++ready_count;
             }
         }
     }
-    if (!barrier) throw std::runtime_error("client start barrier timeout");
+    if (ready_count != cfg_.ordering_shards) throw std::runtime_error("client start barrier timeout");
     const auto start = Clock::now();
     measurement_begin_ = start + std::chrono::seconds(cfg_.warmup_seconds);
     measurement_end_ = measurement_begin_ + std::chrono::seconds(cfg_.duration_seconds);
@@ -665,7 +678,8 @@ void ClientEngine::run() {
             // Every read winner has consumed its normal HANDOFF, all local
             // DMA has completed, and all retirements have been reclaimed.
             // Keep the registered region alive until the all-client barrier.
-            net_.send(leader, message(Kind::Stop, cfg_.self));
+            for (size_t owner = 0; owner < cfg_.ordering_shards; ++owner)
+                net_.send(cfg_.replicas[owner], message(Kind::Stop, cfg_.self), 0, true, owner);
             stop_sent_ = true;
         }
         if (stop_sent_ && server_stopped_) break;
@@ -710,7 +724,7 @@ void ClientEngine::print_result() {
               << ",\"read_skipped\":" << read_skipped_
               << ",\"redundant_handoffs\":" << redundant_handoffs_;
     if (kv_keys_)
-        std::cout << ",\"kv_shards\":" << cfg_.kv_shards << ",\"local_lock\":" << int(cfg_.local_lock)
+        std::cout << ",\"ordering_shards\":" << cfg_.ordering_shards << ",\"kv_shards\":" << cfg_.kv_shards << ",\"local_lock\":" << int(cfg_.local_lock)
                   << ",\"kv_get_percent\":" << *cfg_.kv_get_percent
                   << ",\"key_bytes\":" << cfg_.key_bytes << ",\"value_bytes\":" << cfg_.value_bytes
                   << ",\"gets\":" << completed_gets_ << ",\"sets\":" << completed_ - completed_gets_;

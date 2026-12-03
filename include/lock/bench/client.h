@@ -23,6 +23,7 @@ struct ClientConfig {
     size_t critical_section_ops = 1; // 0: empty; 1: one completed 8-byte WRITE
     std::optional<uint64_t> kv_get_percent;
     size_t kv_shards = 1;
+    size_t ordering_shards = 1;
     bool local_lock = false;
     size_t key_bytes = 64, value_bytes = 4096;
     size_t outstanding = 1;
@@ -113,6 +114,7 @@ private:
     // Inline markers own no payload buffer, but still consume SQ credits.
     // Every marker is signaled; their CQEs arrive in FIFO order on one QP.
     size_t marker_credit_ = 0;
+    std::array<uint64_t, 256> marker_posted_by_peer_{}, marker_completed_by_peer_{};
     uint64_t markers_posted_ = 0, markers_completed_ = 0;
     std::deque<size_t> deferred_marker_slots_;
     bool markers_drained() const { return markers_posted_ == markers_completed_; }
@@ -131,6 +133,10 @@ private:
     uint64_t redundant_handoffs_ = 0;
     bool stop_sent_ = false;
     bool server_stopped_ = false;
+    std::array<bool, 256> stop_acks_{};
+    size_t stop_count_ = 0;
+    NodeId ordering_node(LockId key) const;
+    bool barrier_peer(NodeId peer, size_t lane) const;
     uint64_t next_sequence_ = 1;
     uint64_t next_work_ = 1;
     Clock::time_point measurement_begin_{}, measurement_end_{};
