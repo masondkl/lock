@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include <iostream>
+#include <string>
 
 namespace lock {
 struct LatencyPercentiles {
@@ -52,6 +54,27 @@ public:
 
     size_t size() const { return size_; }
     size_t capacity() const { return acquire_.size(); }
+
+    // Delta/count varints of the sorted nanosecond samples allow exact cluster percentiles.
+    void print_total_histogram() const {
+        std::string encoded;
+        const auto append = [&](uint64_t n) {
+            constexpr char hex[]="0123456789abcdef";
+            do {
+                unsigned byte=n & 127; n >>= 7;
+                if (n) byte |= 128;
+                encoded.push_back(hex[byte >> 4]);
+                encoded.push_back(hex[byte & 15]);
+            } while (n);
+        };
+        uint64_t previous=0;
+        for (size_t i=0; i<size_;) {
+            size_t j=i+1;
+            while (j<size_ && total_[j]==total_[i]) ++j;
+            append(total_[i]-previous); append(j-i); previous=total_[i]; i=j;
+        }
+        std::cout << "LATENCY_NS " << encoded << '\n';
+    }
 
     // Called only after all clients finish. Sort the populated ranges once,
     // not six full copies of the measurement vectors.

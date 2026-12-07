@@ -13,7 +13,7 @@ constexpr size_t kHandoffScratchReserve = 16ULL * 1024 * 1024;
 inline size_t handoff_log_capacity(size_t server_memory_bytes, bool deadlines = false,
                                    size_t lanes = 1) {
     if (!lanes || lanes > 8) throw std::invalid_argument("invalid Handoff lane count");
-    const size_t headers = rdma::kLogOffset + kHandoffScratchReserve +
+    const size_t headers = rdma::kLogOffset + kHandoffScratchReserve + rdma::kv_reserve(server_memory_bytes) +
                            (deadlines ? lanes * sizeof(uint64_t) : 0);
     const size_t slot_bytes = (deadlines ? kHandoffDeadlineRecordBytes : sizeof(uint64_t)) + sizeof(uint64_t);
     if (server_memory_bytes < headers + slot_bytes)

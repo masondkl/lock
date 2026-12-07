@@ -1,4 +1,5 @@
 #include "lock/config.h"
+#include "lock/bench/kv_frontier.h"
 #include "lock/locks/backend.h"
 #include "lock/locks/handoff_state.h"
 #include <atomic>
@@ -40,6 +41,10 @@ int main(int argc, char** argv) {
         cfg.device = opt.get("device");
         cfg.memory_bytes = opt.number("memory-mib", 512) * 1024ULL * 1024;
         auto replicas = ids(opt.list("replicas"));
+        const auto rd_depth = opt.number("read-atomic-depth", 1);
+        if (!rd_depth || rd_depth > 255) throw std::invalid_argument("invalid read-atomic-depth");
+        cfg.read_atomic_depth = static_cast<uint8_t>(rd_depth);
+        cfg.atomic_memory_nodes = replicas;
         auto clients = ids(opt.list("clients"));
         auto backend = lock::parse_backend(opt.require("backend"));
         const bool profile_requested = opt.number("profile-leader", 0) != 0;
@@ -95,7 +100,12 @@ int main(int argc, char** argv) {
             if (leader || (fixed && cfg.self == replicas[1]))
                 cfg.client_lane_peers = clients;
         }
+        cfg.verify_depth = opt.number("kv", 0) || opt.has("kv-get-percent");
         lock::rdma::Transport net(cfg);
+        if (cfg.verify_depth) {
+            auto shard = std::find(replicas.begin(), replicas.end(), cfg.self) - replicas.begin();
+            lock::FrontierKv::initialize(net, lock_count, shard, replicas.size(), lock::KvOptions::parse(opt));
+        }
         net.connect();
         std::cout << "READY node=" << cfg.self << std::endl;
         if (backend == lock::Backend::Mu || backend == lock::Backend::Handoff) {

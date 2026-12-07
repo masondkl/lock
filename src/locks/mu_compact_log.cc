@@ -20,7 +20,7 @@ size_t deadline_publication_credits(size_t records) {
 }
 
 size_t log_capacity(size_t memory, size_t limit) {
-    constexpr size_t reserve = 16ULL * 1024 * 1024;
+    const size_t reserve = rdma::kv_reserve(memory) + 16ULL * 1024 * 1024;
     if (memory <= rdma::kLogOffset + reserve)
         throw std::invalid_argument("compact log memory too small");
     const size_t capacity = (memory - reserve - rdma::kLogOffset) / sizeof(uint64_t);

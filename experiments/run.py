@@ -25,13 +25,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "experiments/bootstrap_cloudlab.sh"
 RESOURCE_MODES = ("off", "poll", "profile")
 MAX_BENCHMARK_LOCKS = 10_000
+# Each tuple gives GET percent, key bytes, and value bytes. The sum is the artifact transfer size.
+TWITTER_PROFILES = {"twitter14": (65, 96, 318), "twitter53": (89, 36, 9177)}
 EXCLUSIVE_BACKENDS = {"declock": "declock_cql", "shiftlock": "shiftlock_rc_cas"}
 
 def sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 def exclusive_tuning(suite: dict, backend: str) -> dict:
-    tuning = {"read_atomic_depth": suite.get("read_atomic_depth", 1)}
+    tuning = {"read_atomic_depth": suite.get("read_atomic_depth", 1),
+              "local_cohort_max": suite.get("local_cohort_max", 1)}
     if backend == "declock":
         tuning["cql_prefetch"] = suite.get("cql_prefetch", "successor")
     if backend == "shiftlock":
@@ -39,31 +42,55 @@ def exclusive_tuning(suite: dict, backend: str) -> dict:
     return tuning
 
 
+def exclusive_memory_nodes(topo: Topology, suite: dict) -> tuple[int, ...]:
+    count = suite.get("memory_shards", 1)
+    if type(count) is not int or not 1 <= count <= min(3, len(topo.replicas)):
+        raise ValueError("memory_shards must select one to three available replicas")
+    return topo.replicas[:count]
+
+
 def cases(suite: dict):
     allowed = {"cas", "mu", "handoff", *EXCLUSIVE_BACKENDS}
     if set(suite["backends"]) - allowed:
         raise ValueError("unknown backend")
-    for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000))):
+    for key, bounds in (("read_atomic_depth", (1, 16)), ("shift_retry_base_ns", (0, 1000000)),
+                        ("local_cohort_max", (1, 16))):
         if key in suite and (type(suite[key]) is not int or not bounds[0] <= suite[key] <= bounds[1]):
             raise ValueError(f"{key} must be an integer in {bounds[0]}..{bounds[1]}")
     if suite.get("cql_prefetch", "successor") not in ("successor", "ring"):
         raise ValueError("cql_prefetch must be successor or ring")
     locks = suite["locks"]
     critical_section_ops = suite.get("critical_section_ops", 1)
-    if type(locks) is not int or not 1 <= locks <= MAX_BENCHMARK_LOCKS:
+    twitter = any(d in TWITTER_PROFILES for d in suite["distributions"])
+    if twitter and (locks != 100_000 or not set(suite["distributions"]) <= TWITTER_PROFILES.keys()):
+        raise ValueError("Twitter suites use a separate 100,000-record build")
+    if not twitter and (type(locks) is not int or not 1 <= locks <= MAX_BENCHMARK_LOCKS):
         raise ValueError(f"locks must be an integer in 1..{MAX_BENCHMARK_LOCKS}")
     if type(critical_section_ops) is not int or critical_section_ops not in (0, 1):
         raise ValueError("critical_section_ops must be 0 or 1")
-    for backend, distribution, workers, outstanding, repeat in itertools.product(
+    kv = suite.get("kv", False) or "kv_get_percentages" in suite
+    mixes = suite.get("kv_get_percentages", [50]) if kv else [None]
+    key_bytes, value_bytes = suite.get("key_bytes", 16), suite.get("value_bytes", 100)
+    if twitter and not kv:
+        raise ValueError("Twitter profiles require KV mode")
+    if kv:
+        if critical_section_ops != 1:
+            raise ValueError("KV requires critical_section_ops=1")
+        if not isinstance(mixes, list) or not mixes or any(type(m) is not int or not 0 <= m <= 100 for m in mixes):
+            raise ValueError("kv_get_percentages must list integer GET percentages in 0..100")
+        if (type(key_bytes) is not int or type(value_bytes) is not int or
+                min(key_bytes, value_bytes) < 1 or (key_bytes == 1 and locks > 256)):
+            raise ValueError("invalid KV key_bytes or value_bytes")
+    for backend, distribution, workers, outstanding, repeat, mix in itertools.product(
             suite["backends"], suite["distributions"], suite.get("workers", [1]),
-            suite["outstanding"], range(suite["repetitions"])):
+            suite["outstanding"], range(suite["repetitions"]), mixes):
         if outstanding < 1 or outstanding > 512:
             raise ValueError("outstanding must be 1..512")
-        if distribution not in ("uniform", "zipf_0.5", "zipf_0.99"):
+        if distribution not in ("uniform", "zipf_0.5", "zipf_0.99", *TWITTER_PROFILES):
             raise ValueError("unsupported lock distribution")
         if workers < 1 or workers > 16 or workers * outstanding > 512:
             raise ValueError("logical workers * outstanding must be 1..512")
-        if backend in EXCLUSIVE_BACKENDS and (critical_section_ops or workers * outstanding > 256):
+        if backend in EXCLUSIVE_BACKENDS and ((critical_section_ops and not kv) or workers * outstanding > 256):
             raise ValueError("exclusive baselines require an empty critical section and at most 256 slots per client")
         case = dict(backend=backend, distribution=distribution,
                     workers=workers, outstanding=outstanding, repeat=repeat,
@@ -71,6 +98,22 @@ def cases(suite: dict):
                     handoff_gc=int(backend == "handoff" and suite.get("handoff_gc", False)),
                     handoff_read_percent=suite.get("handoff_read_percent", 0),
                     handoff_local_cohort_max=suite.get("handoff_local_cohort_max", 0))
+        if kv:
+            shards = suite.get("memory_shards", 1) if backend in EXCLUSIVE_BACKENDS else suite["replicas"]
+            if type(shards) is not int or shards < 1:
+                raise ValueError("invalid KV shard count")
+            if twitter:
+                if (mix, key_bytes, value_bytes) != TWITTER_PROFILES[distribution]:
+                    raise ValueError("KV settings must match the selected Twitter profile")
+                if suite.get("server_memory_mib", 512) < 2048 or (backend in EXCLUSIVE_BACKENDS and shards != 1):
+                    raise ValueError("Twitter profiles require 2 GiB servers and one primary data node")
+            records = (locks + shards - 1) // shards
+            width = key_bytes + value_bytes
+            if ((not twitter and records * width > (16 << 20)) or workers * outstanding * width > (16 << 20)):
+                raise ValueError("KV records exceed registered scratch per node")
+            case.update(kv_get_percent=mix, key_bytes=key_bytes, value_bytes=value_bytes)
+            if backend == "handoff" and suite.get("fixed_handoff"):
+                case["handoff_read_percent"] = mix
         if modes := suite.get("resource_modes"):
             # Adjacent modes use the same workload seed. Rotate their order across repeats.
             offset = repeat % len(modes)
@@ -115,7 +158,7 @@ def validate_fixed_handoff(topo: Topology, suite: dict) -> None:
         raise ValueError("handoff_local_cohort_max must be an integer in 0..16")
     if read_percent and (config is None or suite.get("critical_section_ops", 1) != 1):
         raise ValueError("protected reads require fixed Handoff and critical_section_ops=1")
-    if cohort_max and (config is None or (suite.get("critical_section_ops", 1) != 0 and not read_percent)):
+    if cohort_max and (config is None or (suite.get("critical_section_ops", 1) != 0 and not (read_percent or suite.get("kv") or "kv_get_percentages" in suite))):
         raise ValueError("Handoff local cohorts require fixed deadlines and an empty or read workload")
     marker_batch = suite.get("handoff_marker_batch", 1)
     if type(marker_batch) is not int or not 1 <= marker_batch <= 16:
@@ -177,10 +220,15 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
     ]
     if smoke:
         return ["./build/lock_rdma_smoke", *common]
+    kv_args = [arg(key.replace("_", "-"), case[key])
+               for key in ("kv_get_percent", "key_bytes", "value_bytes") if key in case]
     if case["backend"] in EXCLUSIVE_BACKENDS:
-        return ["./build/lock_exclusive_bench", arg("id", node.id), arg("peers", topo.peers_arg()),
+        memory = exclusive_memory_nodes(topo, suite)
+        memory_arg = (arg("memory-node", memory[0]) if len(memory) == 1
+                      else arg("memory-nodes", ",".join(map(str, memory))))
+        return ["./build/lock_exclusive_bench", *kv_args, arg("id", node.id), arg("peers", topo.peers_arg()),
                 arg("port", topo.tcp_port), arg("ib-port", topo.ib_port), arg("device", topo.device),
-                arg("memory-node", topo.replicas[0]), arg("backend", case["backend"]),
+                memory_arg, arg("backend", case["backend"]),
                 arg("workers", case["workers"]), arg("outstanding", case["outstanding"]),
                 arg("locks", case["locks"]), arg("distribution", case["distribution"]),
                 arg("warmup-seconds", suite["warmup_seconds"]), arg("seconds", suite["duration_seconds"]),
@@ -189,6 +237,8 @@ def process_command(topo: Topology, node, suite: dict, case: dict,
                 arg("latency-sample-capacity", suite["latency_sample_capacity"]),
                 *(arg(key.replace("_", "-"), value)
                   for key, value in exclusive_tuning(suite, case["backend"]).items())]
+    common.extend(kv_args)
+    common.append(arg("read-atomic-depth", suite.get("read_atomic_depth", 1)))
     if node.role == "client":
         common.append(arg("critical-section-ops", case["critical_section_ops"]))
         if "latency_sample_capacity" in suite:
@@ -375,10 +425,11 @@ def bootstrap_node(remote: Remote, node, script: str, build: bool) -> str:
     return compiler
 
 
-def build_command(remote_dir: str, compiler: str) -> str:
+def build_command(remote_dir: str, compiler: str, twitter: bool = False) -> str:
     return (f"cd {shlex.quote(remote_dir)} && "
             + shlex.join(["cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
-                          "-DLOCK_WITH_RDMA=ON", f"-DCMAKE_CXX_COMPILER={compiler}"])
+                          "-DLOCK_WITH_RDMA=ON", f"-DLOCK_TWITTER_KV={'ON' if twitter else 'OFF'}",
+                          f"-DCMAKE_CXX_COMPILER={compiler}"])
             + " && cmake --build build -j 4"
             + " && (test -x build/lock_server && test -x build/lock_client && test -x build/lock_rdma_smoke"
             + " || { echo 'RDMA targets missing. Check CMake output and libibverbs.' >&2; exit 1; })")
@@ -469,10 +520,9 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     fixed = suite.get("fixed_handoff", {}) if not smoke else {}
     exclusive = not smoke and case["backend"] in EXCLUSIVE_BACKENDS
     if exclusive:
-        # Keep the same clients and use the Handoff leader as the single
-        # memory server. Spare replicas do not run idle benchmark clients.
-        active = (*topo.replicas[:1], *topo.clients)
-        topo = replace(topo, replicas=topo.replicas[:1],
+        memory_nodes = exclusive_memory_nodes(topo, suite)
+        active = (*memory_nodes, *topo.clients)
+        topo = replace(topo, replicas=memory_nodes,
                        nodes=tuple(node for node in topo.nodes if node.id in active))
     if fixed:
         # Every participant, including the future replacement, gets the same
@@ -481,6 +531,8 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
     name = ("smoke" if smoke else
             f"{case['backend']}-{case['distribution']}-k{case.get('workers', 1)}-w{case['outstanding']}"
             f"-l{case['locks']}-cs{case['critical_section_ops']}-gc{case['handoff_gc']}-r{case['repeat']}")
+    if "kv_get_percent" in case:
+        name += f"-kv-g{case['kv_get_percent']}-k{case['key_bytes']}-v{case['value_bytes']}"
     if mode := case.get("resource_mode"):
         name += f"-{mode}"
     name = f"{name}-{output_dir.name}"
@@ -498,6 +550,7 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                         + suite["duration_seconds"] + watchdog)
     if exclusive:
         manifest["memory_node"] = topo.replicas[0]
+        manifest["memory_nodes"] = list(memory_nodes)
     if remote.dry_run:
         for node in topo.nodes:
             if case.get("resource_mode") == "poll":
@@ -589,6 +642,27 @@ def run_case(remote: Remote, topo: Topology, suite: dict, case: dict,
                                   any(record.get(key) != value for key, value in
                                       exclusive_tuning(suite, case["backend"]).items())):
                     raise ValueError(f"invalid exclusive benchmark configuration from node {node_id}")
+                if exclusive:
+                    per_shard = record.get("completed_by_shard", [])
+                    if (record.get("memory_nodes") != list(memory_nodes) or
+                        not isinstance(per_shard, list) or len(per_shard) != len(memory_nodes) or
+                        any(type(value) is not int or value < 0 for value in per_shard) or
+                        sum(per_shard) != record.get("completed")):
+                        raise ValueError(f"invalid exclusive shard accounting from node {node_id}")
+                    measured_local = record.get("local_pairs")
+                    total_local = record.get("local_pairs_total")
+                    if (type(measured_local) is not int or type(total_local) is not int or
+                        not 0 <= measured_local <= min(total_local, record["completed"]) or
+                        total_local > record["total_completed"] or
+                        (suite.get("local_cohort_max", 1) == 1 and total_local != 0)):
+                        raise ValueError(f"invalid local cohort accounting from node {node_id}")
+                if "kv_get_percent" in case:
+                    gets, sets = record.get("gets"), record.get("sets")
+                    if (any(record.get(k) != case[k] for k in ("kv_get_percent", "key_bytes", "value_bytes")) or
+                            type(gets) is not int or type(sets) is not int or min(gets, sets) < 0 or
+                            gets + sets != record.get("completed") or
+                            (case["kv_get_percent"] == 0 and gets) or (case["kv_get_percent"] == 100 and sets)):
+                        raise ValueError(f"invalid KV accounting from node {node_id}")
                 if record.get("completed", 0) <= 0:
                     raise ValueError(f"no completed pairs from node {node_id}")
                 read_percent = case.get("handoff_read_percent", 0)
@@ -857,7 +931,7 @@ def main() -> int:
             "DEPLOY", n, lambda node: remote.deploy(node, ROOT, remote_dir)))
     if not args.skip_build:
         remote.parallel(topo.nodes, lambda n: setup("BUILD", n, lambda node: remote.command(
-            node, build_command(remote_dir, compilers[node.id]), timeout=900, operation="CMake build")))
+            node, build_command(remote_dir, compilers[node.id], any(d in TWITTER_PROFILES for d in suite["distributions"])), timeout=900, operation="CMake build")))
     all_cases = [{}] if args.smoke else list(cases(suite))
     if args.only_backend and not args.smoke:
         all_cases = [c for c in all_cases if c["backend"] == args.only_backend]

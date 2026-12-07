@@ -9,10 +9,15 @@
 #include <vector>
 
 namespace lock::rdma {
+constexpr size_t kKvReserve = kTwitterLayout ? 1ULL << 30 : 0;
+constexpr size_t kMaxBenchmarkLocks = kTwitterLayout ? 100'000 : 10'000;
+constexpr size_t kv_reserve(size_t memory_bytes) {
+    return memory_bytes > kKvReserve + (64ULL << 20) ? kKvReserve : 0;
+}
 constexpr size_t kFlagOffset = 0x10000;
-constexpr size_t kDataOffset = 0x20000;
-constexpr size_t kReceiveOffset = 0x40000;
-constexpr size_t kLogOffset = 0x100000;
+constexpr size_t kDataOffset = kTwitterLayout ? 0x100000 : 0x20000;
+constexpr size_t kReceiveOffset = kTwitterLayout ? 0x200000 : 0x40000;
+constexpr size_t kLogOffset = kTwitterLayout ? 0x300000 : 0x100000;
 constexpr size_t kScratchOffset = 64ULL * 1024 * 1024;
 constexpr size_t kDefaultMemoryBytes = 128ULL * 1024 * 1024;
 
@@ -48,9 +53,10 @@ struct Config {
     std::string device;
     size_t memory_bytes = kDefaultMemoryBytes;
     uint32_t receive_depth = 128;
-    // Optional depth experiment on links to one memory node.
-    NodeId atomic_memory_node = 0;
+    // Read/atomic limits on client-to-memory RC queue pairs.
+    std::vector<NodeId> atomic_memory_nodes;
     uint8_t read_atomic_depth = 1;
+    bool verify_depth = false;
     // Leader-only Mu configuration: these peer QPs get a dedicated
     // replication CQ, separate from the client-communication CQ.
     std::vector<NodeId> replication_peers;

@@ -10,7 +10,7 @@ ReplicatedLog::ReplicatedLog(rdma::Transport& net, std::vector<NodeId> replicas,
         throw std::invalid_argument("only three or five replicas are supported");
     if (std::find(replicas_.begin(), replicas_.end(), net.self()) == replicas_.end())
         throw std::invalid_argument("leader is not a replica");
-    const size_t scratch_start = net.memory_bytes() - 16ULL * 1024 * 1024;
+    const size_t scratch_start = net.memory_bytes() - rdma::kv_reserve(net.memory_bytes()) - 16ULL * 1024 * 1024;
     capacity_ = (scratch_start - rdma::kLogOffset) / sizeof(LogRecord);
 }
 uint64_t ReplicatedLog::append(const Message& m) {

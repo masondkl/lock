@@ -16,14 +16,15 @@
 #include <utility>
 namespace lock {
 namespace {
-constexpr size_t kMaxBenchmarkLocks = 10'000;
+using rdma::kMaxBenchmarkLocks;
 constexpr size_t kMinReplicaCount = 3;
-constexpr size_t kMaxFlagsPerShard = (kMaxBenchmarkLocks + kMinReplicaCount - 1) / kMinReplicaCount;
+constexpr size_t kMaxFlagsPerShard = kTwitterLayout ? kMaxBenchmarkLocks : (kMaxBenchmarkLocks + kMinReplicaCount - 1) / kMinReplicaCount;
 static_assert(rdma::kFlagOffset + kMaxFlagsPerShard * sizeof(uint64_t) <= rdma::kDataOffset);
 static_assert(rdma::kDataOffset + kMaxBenchmarkLocks * sizeof(uint64_t) <= rdma::kReceiveOffset);
 static_assert(kMaxBenchmarkLocks - 1 <= kMuMaxLockId);
 
-std::pair<NodeId, size_t> cas_location(const std::vector<NodeId>& nodes, LockId key) {
+std::pair<NodeId, size_t> cas_location(const std::vector<NodeId>& nodes, LockId key, bool kv) {
+    if (kTwitterLayout && kv) return {nodes.front(), rdma::kFlagOffset + key * sizeof(uint64_t)};
     // Both acquire and unlock use a dense flag slot on the key's home node.
     const size_t shards = nodes.size();
     return {nodes[key % shards], rdma::kFlagOffset + (key / shards) * sizeof(uint64_t)};
@@ -49,10 +50,10 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
         throw std::invalid_argument("protected reads require fixed-deadline Handoff and critical-section-ops=1");
     if (cfg_.handoff_local_cohort_max &&
         (cfg_.backend != Backend::Handoff || !cfg_.deadline.enabled() ||
-         (cfg_.critical_section_ops && !cfg_.handoff_read_percent)))
+         (cfg_.critical_section_ops && !cfg_.kv && !cfg_.handoff_read_percent)))
         throw std::invalid_argument("Handoff local cohorts require fixed deadlines and an empty or read workload");
     if (!cfg_.lock_count || cfg_.lock_count > kMaxBenchmarkLocks)
-        throw std::invalid_argument("locks must be 1..10000");
+        throw std::invalid_argument("lock count exceeds this build's supported range");
     if (cfg_.handoff_local_cohort_max)
         local_cohorts_.resize(cfg_.lock_count);
     if (cfg_.critical_section_ops == 0) empty_sections_.reserve(ops_.size());
@@ -87,6 +88,10 @@ ClientEngine::ClientEngine(rdma::Transport& net, ClientConfig cfg)
             net_.memory_bytes() < rdma::kScratchOffset + 16ULL * 1024 * 1024)
             throw std::invalid_argument("peer READ requires the handoff client layout");
     }
+    if (cfg_.kv) {
+        if (cfg_.critical_section_ops != 1) throw std::invalid_argument("KV requires one transfer");
+        kv_.emplace(net_, cfg_.lock_count, cfg_.replicas, ops_.size(), cfg_.seed, cfg_.kv_options);
+    }
     for (auto& op : ops_) {
         op.cas_result = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
         op.data_value = static_cast<uint64_t*>(net_.allocate(sizeof(uint64_t), 8));
@@ -111,7 +116,7 @@ WorkId ClientEngine::track(size_t slot, Purpose purpose) {
 void ClientEngine::post_cas(size_t slot) {
     auto& op = ops_[slot];
     op.phase = Phase::WaitCas;
-    const auto [owner, offset] = cas_location(cfg_.replicas, op.lock);
+    const auto [owner, offset] = cas_location(cfg_.replicas, op.lock, cfg_.kv);
     net_.compare_swap(owner, op.cas_result, offset,
                       0, 1, track(slot, Purpose::AcquireCas));
 }
@@ -122,12 +127,14 @@ void ClientEngine::submit(size_t slot) {
     ++op.generation;
     op.request = 0;
     if (!op.retry_lock) {
-        op.lock = pickers_.at(slot / cfg_.outstanding).next();
-        op.read_only = cfg_.handoff_read_percent &&
+        auto& picker = pickers_.at(slot / cfg_.outstanding);
+        op.lock = picker.next();
+        op.read_only = kv_ ? (picker.trace_get().has_value() ? *picker.trace_get() : kv_->choose_get()) : cfg_.handoff_read_percent &&
             std::uniform_int_distribution<unsigned>(0, 99)(read_mix_) < cfg_.handoff_read_percent;
     }
     op.retry_lock = false;
     op.begun = Clock::now();
+    if (kv_) kv_->prepare(slot, op.lock, op.read_only);
     op.skipped = false;
     op.leader_retired = false;
     op.deadline_ns = 0;
@@ -168,6 +175,11 @@ void ClientEngine::begin_critical_section(size_t slot) {
     if (cfg_.critical_section_ops == 0) {
         op.phase = Phase::EmptyCriticalSection;
         empty_sections_.push_back(slot);
+        return;
+    }
+    if (kv_) {
+        op.phase = op.read_only ? Phase::Reading : Phase::Writing;
+        kv_->post(net_, slot, track(slot, op.read_only ? Purpose::DataRead : Purpose::DataWrite));
         return;
     }
     const auto offset = rdma::kDataOffset + op.lock * sizeof(uint64_t);
@@ -218,7 +230,7 @@ void ClientEngine::release(size_t slot) {
                   message(Kind::Release, cfg_.self, op.lock, op.request),
                   0, true, lock_lane(op.lock, cfg_.mu_lanes));
     } else {
-        const auto [owner, offset] = cas_location(cfg_.replicas, op.lock);
+        const auto [owner, offset] = cas_location(cfg_.replicas, op.lock, cfg_.kv);
         op.phase = Phase::WaitCasRelease;
         if (cfg_.cas_release_guarded) {
             net_.compare_swap(owner, op.cas_result, offset, 1, 0,
@@ -232,11 +244,13 @@ void ClientEngine::release(size_t slot) {
 void ClientEngine::complete(size_t slot) {
     auto& op = ops_[slot];
     auto now = Clock::now();
+    if (kv_ && !op.skipped) kv_->finished_get(slot);
     if (!op.skipped && op.begun >= measurement_begin_ && now <= measurement_end_) {
         latency_samples_.record(nanos(op.acquired - op.begun), nanos(now - op.begun));
         ++completed_;
         if (!op.request) ++borrowed_pairs_;
-        if (op.read_only) {
+        if (kv_) (op.read_only ? kv_gets_ : kv_sets_)++;
+        if (cfg_.handoff_read_percent && op.read_only) {
             ++protected_reads_;
             if (!op.request) ++borrowed_reads_;
         }
@@ -671,12 +685,14 @@ void ClientEngine::handle(const rdma::Completion& c) {
         else throw std::runtime_error("CAS returned invalid lock value");
         break;
     case Purpose::DataWrite:
+        if (kv_) kv_->on_completion(wait.slot, c);
         if (c.kind != rdma::CompletionKind::Write || op.phase != Phase::Writing)
             throw std::runtime_error("invalid data WRITE completion");
         release(wait.slot);
         break;
     case Purpose::DataRead:
-        if (c.kind != rdma::CompletionKind::Read || c.peer != cfg_.replicas.back() ||
+        if (kv_) kv_->on_completion(wait.slot, c);
+        if (c.kind != rdma::CompletionKind::Read || (!kv_ && c.peer != cfg_.replicas.back()) ||
             op.phase != Phase::Reading)
             throw std::runtime_error("invalid protected READ completion");
         release(wait.slot);
@@ -773,12 +789,17 @@ void ClientEngine::print_result() {
     if (latency_samples_.size() != completed_)
         throw std::runtime_error("latency sample count mismatch");
     const auto latency = latency_samples_.summarize();
+    if (kTwitterLayout) latency_samples_.print_total_histogram();
     const char* name = cfg_.backend == Backend::Cas ? "cas" :
                        cfg_.backend == Backend::Mu ? "mu" : "handoff";
     std::cout << "RESULT {"
               << "\"node\":" << cfg_.self
               << ",\"backend\":\"" << name << "\""
               << ",\"locks\":" << cfg_.lock_count
+              << ",\"gets\":" << kv_gets_ << ",\"sets\":" << kv_sets_
+              << ",\"kv_get_percent\":" << (cfg_.kv ? cfg_.kv_options.get_percent : 0)
+              << ",\"key_bytes\":" << (cfg_.kv ? cfg_.kv_options.key_bytes : 0)
+              << ",\"value_bytes\":" << (cfg_.kv ? cfg_.kv_options.value_bytes : 0)
               << ",\"critical_section_ops\":" << cfg_.critical_section_ops
               << ",\"handoff_read_percent\":" << cfg_.handoff_read_percent
               << ",\"handoff_local_cohort_max\":" << cfg_.handoff_local_cohort_max

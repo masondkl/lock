@@ -1,4 +1,5 @@
 #pragma once
+#include "lock/bench/kv_frontier.h"
 
 #include "lock/rdma/transport.h"
 
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace lock::exclusive {
@@ -17,6 +19,7 @@ enum class Protocol { DecLock = 1, ShiftLock = 2 };
 using Clock = std::chrono::steady_clock;
 constexpr unsigned kWorkerBits = 8;
 constexpr size_t kMaxWorkers = size_t{1} << kWorkerBits;
+constexpr unsigned kMaxLocalCohort = 16;
 
 // CQL uses a single FAA word: a 40-bit queue head and a 24-bit occupancy.
 // Each 8-byte ring slot holds a 40-bit ticket and a 24-bit client route.
@@ -50,28 +53,73 @@ struct Layout {
     }
 };
 
+class MemoryShards {
+public:
+    explicit MemoryShards(std::vector<NodeId> nodes) : nodes_(std::move(nodes)) {
+        if (nodes_.empty() || nodes_.size() > 3)
+            throw std::invalid_argument("configure one to three memory nodes");
+        for (auto it = nodes_.begin(); it != nodes_.end(); ++it) {
+            const auto id = *it;
+            if (!id || id > 255 || std::find(nodes_.begin(), it, id) != it)
+                throw std::invalid_argument("memory node IDs must be distinct and in 1..255");
+            signature_ = (signature_ << 8) | id;
+        }
+    }
+
+    NodeId coordinator() const { return nodes_.front(); }
+    const std::vector<NodeId>& nodes() const { return nodes_; }
+    uint32_t signature() const { return signature_; }
+    bool contains(NodeId node) const {
+        return std::find(nodes_.begin(), nodes_.end(), node) != nodes_.end();
+    }
+    std::pair<NodeId, LockId> locate(LockId id) const {
+        const auto count = nodes_.size();
+        return {nodes_[id % count], id / count};
+    }
+    size_t lock_count(size_t total, size_t shard) const {
+        return total / nodes_.size() + (shard < total % nodes_.size());
+    }
+
+private:
+    std::vector<NodeId> nodes_;
+    uint32_t signature_ = 0;
+};
+
 struct Counters {
     uint64_t faa = 0, cas = 0, reads = 0, writes = 0;
     uint64_t read_bytes = 0;
     uint64_t enqueue_retries = 0, clear_misses = 0, refetches = 0;
-    uint64_t peer_sends = 0, local_notifications = 0;
+    uint64_t peer_sends = 0, local_notifications = 0, local_pairs = 0;
 };
 
 struct Finished {
     size_t worker;
+    NodeId memory;
+    bool local;
     Clock::time_point submitted, acquired, released;
 };
 
-template<Protocol protocol, class Network = rdma::Transport>
+template<Protocol protocol, class Network = rdma::Transport, bool use_local_cohort = false>
 class Client {
 public:
     Client(Network& net, NodeId memory, size_t workers, Layout layout,
            uint32_t retry_base_ns = 0, uint64_t seed = 1)
+        : Client(net, MemoryShards({memory}), workers, layout, retry_base_ns, seed) {}
+
+    Client(Network& net, const MemoryShards& memory, size_t workers, Layout layout,
+           uint32_t retry_base_ns = 0, uint64_t seed = 1,
+           size_t lock_count = 0, unsigned local_cohort_max = 1, FrontierKv* kv = nullptr)
         : net_(net), self_(net.self()), memory_(memory), layout_(layout),
           scratch_words_(layout.scratch_words()), workers_(workers),
-          retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)) {
+          retry_base_ns_(retry_base_ns), rng_(seed ^ (uint64_t{self_} << 16)),
+          local_cohort_max_(local_cohort_max), kv_(kv) {
         if (!workers || workers > kMaxWorkers || layout.protocol != protocol)
             throw std::invalid_argument("invalid exclusive benchmark client layout");
+        if constexpr (use_local_cohort) {
+            if (!lock_count || local_cohort_max <= 1 || local_cohort_max > kMaxLocalCohort)
+                throw std::invalid_argument("invalid local cohort size or lock count");
+            local_queues_.resize(lock_count);
+        }
         scratch_ = static_cast<uint64_t*>(
             net_.allocate(workers * scratch_words_ * sizeof(uint64_t), 64));
         finished_.reserve(workers);
@@ -79,27 +127,25 @@ public:
         if (retry_base_ns_) retries_.reserve(workers);
     }
 
-    void submit(size_t slot, LockId lock, Clock::time_point now) {
+    void submit(size_t slot, LockId lock, Clock::time_point now, std::optional<bool> trace_get = {}) {
         auto& w = workers_[slot];
         if (w.phase != Phase::Idle) throw std::logic_error("worker already has a request");
         w.lock = lock;
-        w.offset = layout_.header(lock);
         w.submitted = now;
+        if (kv_) kv_->prepare(slot, lock, trace_get ? *trace_get : kv_->choose_get());
         ++active_;
-
-        if constexpr (protocol == Protocol::DecLock) {
-            w.phase = Phase::CqlEnqueue;
-            w.grant_seen = false;
-            ++counters_.faa;
-            net_.fetch_add(memory_, result(slot), w.offset, 1, work_id(slot));
-        } else {
-            w.request = make_request_id(self_, (++w.generation << kWorkerBits) | slot);
-            w.successor = 0;
-            w.expected = 0;
-            w.retry_step = 0;
-            w.phase = Phase::ShiftEnqueue;
-            shift_enqueue(slot);
+        if constexpr (use_local_cohort) {
+            auto& queue = local_queues_.at(lock);
+            if (queue.owner != kNoSlot) {
+                w.phase = Phase::LocalWait;
+                if (queue.tail == kNoSlot) queue.head = slot;
+                else workers_[queue.tail].next_local = slot;
+                queue.tail = slot;
+                return;
+            }
+            queue.owner = slot;
         }
+        start_remote(slot);
     }
 
     void handle(const rdma::Completion& event) {
@@ -109,10 +155,27 @@ public:
             receive(event.peer, event.message);
             return;
         }
-        if (event.peer != memory_ || !event.work_id || event.work_id > workers_.size())
+        if (kv_ && event.work_id > workers_.size() && event.work_id <= 2 * workers_.size()) {
+            const size_t slot = event.work_id - workers_.size() - 1;
+            auto& w = workers_[slot];
+            if (w.phase != Phase::Protected) throw std::logic_error("unexpected protected completion");
+            kv_->on_completion(slot, event);
+            const size_t owner = w.kv_owner;
+            const size_t next = w.kv_next;
+            if (slot != owner) {
+                record_finished(slot, Clock::now(), true);
+                ++counters_.local_pairs;
+            }
+            if (next != kNoSlot) begin_kv(next, owner);
+            else release_remote(owner);
+            return;
+        }
+        if (!event.work_id || event.work_id > workers_.size())
             throw std::runtime_error("unexpected lock work completion");
 
         const size_t slot = static_cast<size_t>(event.work_id - 1);
+        if (event.peer != workers_[slot].memory)
+            throw std::runtime_error("lock completion from the wrong memory shard");
         if constexpr (protocol == Protocol::DecLock)
             cql_completion(slot, event.kind);
         else
@@ -151,12 +214,13 @@ public:
 
 private:
     enum class Phase {
-        Idle, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
+        Idle, LocalWait, Protected, CqlEnqueue, CqlPublish, CqlWaitGrant, CqlDequeue, CqlRefetch,
         ShiftEnqueue, ShiftWaitGrant, ShiftClear, ShiftWaitSuccessor
     };
     struct Worker {
         Phase phase = Phase::Idle;
-        LockId lock = 0;
+        LockId lock = 0, local_lock = 0;
+        NodeId memory = 0;
         size_t offset = 0;
         Clock::time_point submitted{}, acquired{};
         uint64_t ticket = 0;
@@ -166,6 +230,15 @@ private:
         uint64_t expected = 0;
         unsigned retry_step = 0;
         RequestId request = 0, successor = 0;
+        uint16_t kv_owner = kNoSlot, kv_next = kNoSlot;
+        uint16_t next_local = kNoSlot;
+    };
+
+    static constexpr uint16_t kNoSlot = kMaxWorkers;
+    struct LocalQueue {
+        uint16_t owner = kNoSlot;
+        uint16_t head = kNoSlot;
+        uint16_t tail = kNoSlot;
     };
 
     struct Retry {
@@ -180,11 +253,69 @@ private:
     static WorkId work_id(size_t slot) { return slot + 1; }
     uint64_t* result(size_t slot) { return scratch_ + slot * scratch_words_; }
 
-    void finish(size_t slot) {
+    void start_remote(size_t slot) {
         auto& w = workers_[slot];
-        finished_.push_back({slot, w.submitted, w.acquired, Clock::now()});
+        const auto [home, local_lock] = memory_.locate(w.lock);
+        w.memory = home;
+        w.local_lock = local_lock;
+        w.offset = layout_.header(local_lock);
+
+        if constexpr (protocol == Protocol::DecLock) {
+            w.phase = Phase::CqlEnqueue;
+            w.grant_seen = false;
+            ++counters_.faa;
+            net_.fetch_add(w.memory, result(slot), w.offset, 1, work_id(slot));
+        } else {
+            w.request = make_request_id(self_, (++w.generation << kWorkerBits) | slot);
+            w.successor = 0;
+            w.expected = 0;
+            w.retry_step = 0;
+            w.phase = Phase::ShiftEnqueue;
+            shift_enqueue(slot);
+        }
+    }
+
+    uint16_t pop_local(LocalQueue& queue) {
+        const auto slot = queue.head;
+        if (slot != kNoSlot) {
+            auto& w = workers_[slot];
+            queue.head = w.next_local;
+            if (queue.head == kNoSlot) queue.tail = kNoSlot;
+            w.next_local = kNoSlot;
+        }
+        return slot;
+    }
+
+    void record_finished(size_t slot, Clock::time_point released, bool local) {
+        auto& w = workers_[slot];
+        if (kv_) kv_->finished_get(slot);
+        finished_.push_back({slot, w.memory, local, w.submitted, w.acquired, released});
         w.phase = Phase::Idle;
         --active_;
+    }
+
+    void finish(size_t slot) {
+        record_finished(slot, Clock::now(), false);
+        if constexpr (use_local_cohort) {
+            auto& queue = local_queues_[workers_[slot].lock];
+            queue.owner = pop_local(queue);
+            if (queue.owner != kNoSlot) start_remote(queue.owner);
+        }
+    }
+
+    void serve_local_waiters(const Worker& owner) {
+        auto& queue = local_queues_[owner.lock];
+        // Keep the remote ticket or tail token on the representative slot.
+        // Run only queued, empty critical sections before releasing that token.
+        for (unsigned served = 1; served < local_cohort_max_ && queue.head != kNoSlot;
+             ++served) {
+            const auto slot = pop_local(queue);
+            auto& waiter = workers_[slot];
+            waiter.memory = owner.memory;
+            waiter.acquired = Clock::now();
+            record_finished(slot, waiter.acquired, true);
+            ++counters_.local_pairs;
+        }
     }
 
     void send_to(NodeId dest, const Message& m) {
@@ -197,9 +328,39 @@ private:
         }
     }
 
+    void begin_kv(size_t slot, size_t owner) {
+        auto& w = workers_[slot];
+        w.memory = workers_[owner].memory;
+        w.kv_owner = owner;
+        w.phase = Phase::Protected;
+        w.acquired = Clock::now();
+        kv_->post(net_, slot, workers_.size() + work_id(slot));
+    }
+
     void release(size_t slot) {
         auto& w = workers_[slot];
+        if (kv_) {
+            size_t tail = slot;
+            if constexpr (use_local_cohort) {
+                // Freeze the same bounded FIFO prefix that the empty grant serves.
+                auto& queue = local_queues_[w.lock];
+                for (unsigned i = 1; i < local_cohort_max_ && queue.head != kNoSlot; ++i) {
+                    const size_t next = pop_local(queue);
+                    workers_[tail].kv_next = next;
+                    tail = next;
+                }
+            }
+            workers_[tail].kv_next = kNoSlot;
+            begin_kv(slot, slot);
+            return;
+        }
         w.acquired = Clock::now();
+        if constexpr (use_local_cohort) serve_local_waiters(w);
+        release_remote(slot);
+    }
+
+    void release_remote(size_t slot) {
+        auto& w = workers_[slot];
 
         if constexpr (protocol == Protocol::DecLock) {
             w.phase = Phase::CqlDequeue;
@@ -210,16 +371,16 @@ private:
             // is known before the FAA. Keep the whole ring for A/B runs.
             const auto words = scratch_words_ - 1;
             const auto read_offset = layout_.full_ring_prefetch
-                ? w.offset + sizeof(uint64_t) : layout_.entry(w.lock, w.ticket + 1);
+                ? w.offset + sizeof(uint64_t) : layout_.entry(w.local_lock, w.ticket + 1);
             counters_.read_bytes += words * sizeof(uint64_t);
-            net_.fetch_add_read(memory_, result(slot), w.offset, kRouteMask,
+            net_.fetch_add_read(w.memory, result(slot), w.offset, kRouteMask,
                                 {result(slot) + 1, words}, read_offset, work_id(slot));
         } else if (w.successor) {
             shift_grant(slot);
         } else {
             w.phase = Phase::ShiftClear;
             ++counters_.cas;
-            net_.compare_swap(memory_, result(slot), w.offset, w.request, 0, work_id(slot));
+            net_.compare_swap(w.memory, result(slot), w.offset, w.request, 0, work_id(slot));
         }
     }
 
@@ -243,7 +404,7 @@ private:
             ++counters_.writes;
             const uint64_t entry = (w.ticket << kRouteBits) |
                                    (static_cast<uint64_t>(self_) << kWorkerBits) | slot;
-            net_.write_inline(memory_, entry, layout_.entry(w.lock, w.ticket),
+            net_.write_inline(w.memory, entry, layout_.entry(w.local_lock, w.ticket),
                               work_id(slot));
             return;
         }
@@ -290,7 +451,7 @@ private:
             ++counters_.reads;
             ++counters_.refetches;
             counters_.read_bytes += sizeof(uint64_t);
-            net_.read_word(memory_, result(slot), layout_.entry(w.lock, w.next_ticket),
+            net_.read_word(w.memory, result(slot), layout_.entry(w.local_lock, w.next_ticket),
                            work_id(slot));
         }
     }
@@ -298,7 +459,7 @@ private:
     void shift_enqueue(size_t slot) {
         const auto& w = workers_[slot];
         ++counters_.cas;
-        net_.compare_swap(memory_, result(slot), w.offset, w.expected, w.request, work_id(slot));
+        net_.compare_swap(w.memory, result(slot), w.offset, w.expected, w.request, work_id(slot));
     }
 
     void schedule_retry(size_t slot) {
@@ -392,13 +553,17 @@ private:
     }
 
     Network& net_;
-    NodeId self_, memory_;
+    NodeId self_;
+    MemoryShards memory_;
     Layout layout_;
     size_t scratch_words_;
     std::vector<Worker> workers_;
     uint32_t retry_base_ns_;
     std::minstd_rand rng_;
     std::vector<Retry> retries_;
+    unsigned local_cohort_max_;
+    std::vector<LocalQueue> local_queues_;
+    FrontierKv* kv_;
     uint64_t* scratch_ = nullptr;
     size_t active_ = 0;
     Counters counters_;

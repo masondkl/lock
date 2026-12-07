@@ -117,6 +117,12 @@ struct Network {
         fabric.work.push_back({Verb::Dequeue, node, dest, id, offset, 0, add, result,
                                prefetch, read_offset});
     }
+    void read_range(NodeId, void*, size_t, size_t, WorkId) {
+        throw std::logic_error("unexpected KV read in empty-section test");
+    }
+    void write(NodeId, const void*, size_t, size_t, WorkId) {
+        throw std::logic_error("unexpected KV write in empty-section test");
+    }
     void read_word(NodeId dest, uint64_t* result, size_t offset, WorkId id) {
         fabric.work.push_back({Verb::Read, node, dest, id, offset, 0, 0, result});
     }

@@ -35,6 +35,7 @@ struct Transport::Impl {
 };
 Transport::Transport(Config c) : impl_(std::make_unique<Impl>(std::move(c))) {}
 Transport::~Transport() = default;
+NodeId Transport::self() const { return impl_->cfg.self; }
 void* Transport::at(size_t offset, size_t length) {
     if (offset > memory_bytes() || length > memory_bytes() - offset)
         throw std::out_of_range("fake MR");
@@ -69,6 +70,9 @@ void Transport::write_inline_word_batch(NodeId peer, std::span<const InlineWordW
         posted.push_back({CompletionKind::Write, peer, i + 1 == words.size() ? end : 0,
                           nullptr, {}, word.offset, word.value});
     }
+}
+void Transport::read_range(NodeId peer, void* result, size_t, size_t offset, WorkId id) {
+    posted.push_back({CompletionKind::Read, peer, id, static_cast<uint64_t*>(result), {}, offset});
 }
 void Transport::read_word(NodeId peer, uint64_t* result, size_t offset, WorkId id) {
     posted.push_back({CompletionKind::Read, peer, id, result, {}, offset});

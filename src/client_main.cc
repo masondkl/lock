@@ -29,6 +29,10 @@ int main(int argc, char** argv) {
         lock::ClientConfig cfg;
         cfg.self = net_cfg.self;
         cfg.replicas = ids(opt.list("replicas"));
+        const auto rd_depth = opt.number("read-atomic-depth", 1);
+        if (!rd_depth || rd_depth > 255) throw std::invalid_argument("invalid read-atomic-depth");
+        net_cfg.read_atomic_depth = static_cast<uint8_t>(rd_depth);
+        net_cfg.atomic_memory_nodes = cfg.replicas;
         cfg.backend = lock::parse_backend(opt.require("backend"));
         cfg.mu_lanes = opt.number("mu-lanes", 1);
         if (cfg.mu_lanes < 1 || cfg.mu_lanes > 8)
@@ -40,6 +44,9 @@ int main(int argc, char** argv) {
             net_cfg.client_lane_peers = {cfg.replicas.front()};
         }
         cfg.lock_count = opt.number("locks", 1000);
+        cfg.kv = opt.number("kv", 0) || opt.has("kv-get-percent");
+        cfg.kv_options = lock::KvOptions::parse(opt);
+        net_cfg.verify_depth = cfg.kv;
         cfg.critical_section_ops = opt.number("critical-section-ops", 1);
         if (cfg.critical_section_ops > 1)
             throw std::invalid_argument("critical-section-ops must be 0 or 1");
@@ -61,7 +68,8 @@ int main(int argc, char** argv) {
         if (cfg.handoff_peer_read && cfg.backend != lock::Backend::Handoff)
             throw std::invalid_argument("peer READ is only supported by handoff");
         cfg.deadline = lock::handoff_deadline_options(opt);
-        cfg.handoff_read_percent = opt.number("handoff-read-percent", 0);
+        cfg.handoff_read_percent = cfg.kv && cfg.backend == lock::Backend::Handoff && cfg.deadline.enabled()
+            ? cfg.kv_options.get_percent : opt.number("handoff-read-percent", 0);
         cfg.handoff_local_cohort_max = opt.number("handoff-local-cohort-max", 0);
         const auto batch_acks = opt.number("handoff-batch-release-acks", 0);
         if (batch_acks > 1 || (batch_acks && !cfg.deadline.enabled()))

@@ -6,6 +6,8 @@ pairs at startup. Clients then use SEND, WRITE, READ, or CAS according to the
 backend. The same client driver supplies key distributions, concurrency, and
 critical-section work to all backends.
 
+The [indexed KV benchmark guide](docs/kv-benchmark.md) covers the flat and Twitter-profile GET/SET sweeps.
+
 ## Backends
 
 | Backend | Acquire | Release |

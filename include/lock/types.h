@@ -7,7 +7,13 @@ using NodeId = uint32_t;
 using LockId = uint32_t;
 using RequestId = uint64_t;
 using WorkId = uint64_t;
-constexpr uint32_t kWireVersion = 1;
+#ifdef LOCK_TWITTER_KV
+constexpr bool kTwitterLayout = true;
+#else
+constexpr bool kTwitterLayout = false;
+#endif
+// A mixed deployment must fail the bootstrap before issuing RDMA writes.
+constexpr uint32_t kWireVersion = kTwitterLayout ? 2 : 1;
 inline RequestId make_request_id(NodeId node, uint64_t sequence) {
     if (node == 0 || node > 65535 || sequence == 0 || sequence >= (1ULL << 48))
         throw std::invalid_argument("request ID out of range");

@@ -10,7 +10,7 @@
 int main() {
     using namespace lock;
     for (NodeId node : {1u, 4u, 255u}) {
-        for (LockId lock : {0u, 999u, 65535u}) {
+        for (LockId lock : {0u, 999u, kMuMaxLockId}) {
             for (uint64_t seq : std::initializer_list<uint64_t>{1, 1400000, kMuSequenceMask}) {
                 for (Kind kind : {Kind::Acquire, Kind::Release}) {
                     auto m = message(kind, node, lock, make_request_id(node, seq));
@@ -31,8 +31,8 @@ int main() {
         }
         return false;
     };
-    assert(fails(message(Kind::Acquire, 4, 0, make_request_id(4, 1ULL << 39))));
-    assert(fails(message(Kind::Acquire, 4, 65536, make_request_id(4, 1))));
+    assert(fails(message(Kind::Acquire, 4, 0, make_request_id(4, kMuSequenceMask + 1))));
+    assert(fails(message(Kind::Acquire, 4, kMuMaxLockId + 1, make_request_id(4, 1))));
     assert(fails(message(Kind::Acquire, 256, 1, make_request_id(256, 1))));
     assert(fails(message(Kind::Release, 4, 1, make_request_id(5, 1))));
     assert(fails(message(Kind::Grant, 4, 1, make_request_id(4, 1))));

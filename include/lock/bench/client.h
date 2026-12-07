@@ -6,6 +6,8 @@
 #include "lock/rdma/transport.h"
 #include "lock/locks/peer_completion.h"
 #include <array>
+#include <optional>
+#include "lock/bench/kv_frontier.h"
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -28,6 +30,8 @@ struct ClientConfig {
     uint64_t duration_seconds = 15;
     uint64_t latency_sample_capacity = 0; // auto: 1.5M samples per measurement second
     uint64_t watchdog_seconds = 90;
+    bool kv = false;
+    KvOptions kv_options;
     bool cas_release_guarded = false;
     bool handoff_peer_read = false;
     bool handoff_gc = false;
@@ -107,6 +111,8 @@ private:
     std::vector<LockPicker> pickers_;
     std::vector<Operation> ops_;
     std::minstd_rand read_mix_;
+    std::optional<FrontierKv> kv_;
+    size_t kv_gets_ = 0, kv_sets_ = 0;
     std::vector<LocalCohort> local_cohorts_;
     size_t local_waiting_ = 0;
     size_t protected_reads_ = 0;
